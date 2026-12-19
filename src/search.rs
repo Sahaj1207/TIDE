@@ -1,13 +1,19 @@
 //! From what's typed to grouped results: the calculator's answer, a Top
-//! Hit, then Applications and Settings (the group with the better match
-//! first), then a web search, as in macOS 26's Spotlight.
+//! Hit, then Applications, Settings, Documents and Folders (the group with
+//! the better match first), then a web search, as in macOS 26's Spotlight.
+//! The list is kept to about ten rows, so the panel always fits.
 
 use crate::calc;
+use crate::files::FileHit;
 use crate::index::{Icon, Item, Kind, Usage, CALCULATOR_APP};
-use crate::rank::fold;
+use crate::rank::{fold, Name};
 
-const MAX_APPS: usize = 6;
-const MAX_SETTINGS: usize = 4;
+/// Rows in all, the Top Hit and the web search included.
+const MAX_ROWS: usize = 10;
+/// The most rows a group gets, and what every group gets first when there
+/// are many (so one busy group can't push the others out).
+const CAPS: [usize; 4] = [5, 3, 5, 3];
+const FAIR_SHARE: usize = 2;
 /// A match on another word an item answers to ranks a little under one on
 /// its name.
 const ALIAS_PENALTY: u32 = 60;
@@ -16,6 +22,8 @@ const ALIAS_PENALTY: u32 = 60;
 pub enum Action {
     /// Open the indexed item at this position.
     Open(usize),
+    /// Open this file or folder.
+    File(String),
     /// Put this text on the clipboard.
     Copy(String),
     /// Open this web address.
@@ -74,6 +82,41 @@ impl Results {
     }
 }
 
+/// The folder a file is in, by name ("Downloads").
+fn parent_name(path: &str) -> String {
+    let parent = path.rsplit_once('\\').map(|(p, _)| p).unwrap_or("");
+    parent.rsplit('\\').next().unwrap_or(parent).to_string()
+}
+
+/// How well a file matches: its name like any other name, then newer
+/// files a little higher. Content matches rank under name matches. When
+/// the files were found for an earlier search (`fresh` false), only those
+/// whose names still match stay, until the new ones arrive.
+fn file_score(f: &FileHit, q: &[char], fresh: bool, usage: &Usage) -> Option<u32> {
+    let stem = match f.name.rsplit_once('.') {
+        Some((stem, _)) if !f.folder && !stem.is_empty() => stem,
+        _ => f.name.as_str(),
+    };
+    let named = Name::new(stem).score(q).or_else(|| Name::new(&f.name).score(q));
+    let base = match (named, f.by_content, fresh) {
+        (Some(s), false, _) => s,
+        (None, false, true) => 400,
+        (_, true, true) => 200,
+        _ => return None,
+    };
+    let newer = 40u32.saturating_sub(f.recency as u32);
+    Some(base.saturating_sub(40) + newer + usage.boost(&format!("file:{}", f.path), q))
+}
+
+fn file_hit(f: &FileHit, top: bool) -> Hit {
+    let detail = if top {
+        if f.folder { "Folder".to_string() } else { "Document".to_string() }
+    } else {
+        parent_name(&f.path)
+    };
+    Hit { title: f.name.clone(), detail, icon: Some(Icon::File(f.path.clone())), action: Action::File(f.path.clone()) }
+}
+
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::App => "Application",
@@ -105,7 +148,8 @@ fn score(item: &Item, q: &[char]) -> Option<u32> {
     best
 }
 
-pub fn search(items: &[Item], usage: &Usage, query: &str, browser: Option<&str>) -> Results {
+/// `files` are what the index found, for this search if `files_fresh`.
+pub fn search(items: &[Item], usage: &Usage, query: &str, browser: Option<&str>, files: &[FileHit], files_fresh: bool) -> Results {
     let typed = query.trim();
     let mut results = Results::default();
     if typed.is_empty() {
@@ -113,56 +157,65 @@ pub fn search(items: &[Item], usage: &Usage, query: &str, browser: Option<&str>)
     }
     let q = fold(typed);
 
-    let mut scored: Vec<(u32, usize)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| score(item, &q).map(|s| (s + usage.boost(&item.key(), &q), i)))
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| items[a.1].name.cmp(&items[b.1].name)));
-
-    // The kind is said once, on the Top Hit; under a group's title it
-    // would only repeat the title.
-    let hit = |i: usize, top: bool| {
-        let item = &items[i];
-        let detail = if top { kind_label(item.kind).to_string() } else { String::new() };
-        Hit { title: item.name.clone(), detail, icon: Some(item.icon()), action: Action::Open(i) }
-    };
+    // Everything that matches, as (score, hit), best first.
+    let mut found: Vec<(u32, usize, Hit)> = Vec::new(); // (score, group, hit)
+    for (i, item) in items.iter().enumerate() {
+        if let Some(s) = score(item, &q) {
+            let group = if item.kind == Kind::App { 0 } else { 1 };
+            found.push((s + usage.boost(&item.key(), &q), group, Hit { title: item.name.clone(), detail: String::new(), icon: Some(item.icon()), action: Action::Open(i) }));
+        }
+    }
+    for f in files {
+        if let Some(s) = file_score(f, &q, files_fresh, usage) {
+            found.push((s, if f.folder { 3 } else { 2 }, file_hit(f, false)));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.title.cmp(&b.2.title)));
 
     let mut top = Vec::new();
     if let Some(v) = calc::answer(typed) {
         let shown = calc::format(v);
         top.push(Hit { title: format!("= {shown}"), detail: "Copy".to_string(), icon: Some(Icon::App(CALCULATOR_APP.to_string())), action: Action::Copy(shown.replace(',', "")) });
-    } else if let Some(&(_, i)) = scored.first() {
-        top.push(hit(i, true));
+    } else if !found.is_empty() {
+        // The kind is said once, on the Top Hit; under a group's title it
+        // would only repeat the title.
+        let (_, group, mut hit) = found.remove(0);
+        hit.detail = match (&hit.action, group) {
+            (Action::Open(i), _) => kind_label(items[*i].kind).to_string(),
+            (Action::File(path), _) => file_hit(&FileHit { name: hit.title.clone(), path: path.clone(), folder: group == 3, by_content: false, recency: 0 }, true).detail,
+            _ => String::new(),
+        };
+        top.push(hit);
     }
-    let taken = if top.first().map(|h| matches!(h.action, Action::Open(_))).unwrap_or(false) { 1 } else { 0 };
 
-    let mut apps = Vec::new();
-    let mut settings = Vec::new();
-    let mut first = [None::<u32>; 2];
-    for &(s, i) in scored.iter().skip(taken) {
-        match items[i].kind {
-            Kind::App if apps.len() < MAX_APPS => {
-                first[0].get_or_insert(s);
-                apps.push(hit(i, false));
-            }
-            Kind::Setting if settings.len() < MAX_SETTINGS => {
-                first[1].get_or_insert(s);
-                settings.push(hit(i, false));
-            }
-            _ => {}
+    // Groups, the best match first, then rows shared out fairly.
+    let titles = ["Applications", "Settings", "Documents", "Folders"];
+    let mut groups: Vec<(u32, usize, Vec<Hit>)> = (0..4).map(|g| (0, g, Vec::new())).collect();
+    for (s, g, hit) in found {
+        if groups[g].2.is_empty() {
+            groups[g].0 = s;
+        }
+        groups[g].2.push(hit);
+    }
+    groups.retain(|g| !g.2.is_empty());
+    groups.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut budget = MAX_ROWS - top.len() - 1;
+    let mut take = vec![0usize; groups.len()];
+    for round in [FAIR_SHARE, usize::MAX] {
+        for (k, g) in groups.iter().enumerate() {
+            let want = g.2.len().min(CAPS[g.1]).min(round);
+            let more = want.saturating_sub(take[k]).min(budget);
+            take[k] += more;
+            budget -= more;
         }
     }
 
     if !top.is_empty() {
         results.sections.push(Section { title: "Top Hit", hits: top });
     }
-    let apps = Section { title: "Applications", hits: apps };
-    let settings = Section { title: "Settings", hits: settings };
-    let (a, b) = if first[1] > first[0] { (settings, apps) } else { (apps, settings) };
-    for s in [a, b] {
-        if !s.hits.is_empty() {
-            results.sections.push(s);
+    for (k, (_, g, hits)) in groups.into_iter().enumerate() {
+        if take[k] > 0 {
+            results.sections.push(Section { title: titles[g], hits: hits.into_iter().take(take[k]).collect() });
         }
     }
     results.sections.push(Section {
@@ -204,7 +257,7 @@ mod tests {
 
     #[test]
     fn top_hit_and_groups() {
-        let r = search(&items(), &Usage::default(), "vis", None);
+        let r = search(&items(), &Usage::default(), "vis", None, &[], true);
         assert_eq!(r.sections[0].title, "Top Hit");
         assert_eq!(r.sections[1].title, "Applications");
         assert_eq!(r.sections.last().unwrap().title, "Web");
@@ -213,32 +266,68 @@ mod tests {
 
     #[test]
     fn aliases_find_programs() {
-        let r = search(&items(), &Usage::default(), "taskmgr", None);
+        let r = search(&items(), &Usage::default(), "taskmgr", None, &[], true);
         assert_eq!(top(&r), "Task Manager");
-        let r = search(&items(), &Usage::default(), "screen", None);
+        let r = search(&items(), &Usage::default(), "screen", None, &[], true);
         assert_eq!(top(&r), "Display");
     }
 
     #[test]
     fn learns_what_was_picked() {
         let mut usage = Usage::default();
-        assert_eq!(top(&search(&items(), &usage, "vis", None)), "Visual Studio 2022");
+        assert_eq!(top(&search(&items(), &usage, "vis", None, &[], true)), "Visual Studio 2022");
         usage.record("app:Visual Studio Code", "vis");
-        assert_eq!(top(&search(&items(), &usage, "vis", None)), "Visual Studio Code");
+        assert_eq!(top(&search(&items(), &usage, "vis", None, &[], true)), "Visual Studio Code");
         // And for shorter typing of the same.
-        assert_eq!(top(&search(&items(), &usage, "v", None)), "Visual Studio Code");
+        assert_eq!(top(&search(&items(), &usage, "v", None, &[], true)), "Visual Studio Code");
     }
 
     #[test]
     fn sums_come_first() {
-        let r = search(&items(), &Usage::default(), "12*7", None);
+        let r = search(&items(), &Usage::default(), "12*7", None, &[], true);
         assert_eq!(top(&r), "= 84");
         assert_eq!(r.sections[0].hits[0].action, Action::Copy("84".into()));
     }
 
+    fn file(name: &str, folder: bool, by_content: bool, recency: usize) -> FileHit {
+        FileHit { name: name.into(), path: format!("C:\\Users\\me\\Documents\\{name}"), folder, by_content, recency }
+    }
+
+    #[test]
+    fn files_in_their_groups() {
+        let files = vec![file("Tax return 2025.pdf", false, false, 0), file("Taxes", true, false, 1), file("Notes.txt", false, true, 2)];
+        let r = search(&items(), &Usage::default(), "tax", None, &files, true);
+        let titles: Vec<&str> = r.sections.iter().map(|s| s.title).collect();
+        // The folder's name is the shorter, closer match: it's the Top Hit.
+        assert_eq!(titles, ["Top Hit", "Documents", "Web"]);
+        assert_eq!(top(&r), "Taxes");
+        assert_eq!(r.sections[0].hits[0].detail, "Folder");
+        // Under Documents, a file shows the folder it's in; a match by
+        // contents comes after the match by name.
+        assert_eq!(r.sections[1].hits[0].detail, "Documents");
+        assert_eq!(r.sections[1].hits[1].title, "Notes.txt");
+    }
+
+    #[test]
+    fn stale_files_stay_only_while_they_still_match() {
+        let files = vec![file("Tax return.pdf", false, false, 0), file("Notes.txt", false, true, 1)];
+        let r = search(&items(), &Usage::default(), "tax r", None, &files, false);
+        assert_eq!(top(&r), "Tax return.pdf");
+        assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn never_more_than_ten_rows() {
+        let files: Vec<FileHit> = (0..30).map(|i| file(&format!("Visual notes {i}.txt"), false, false, i)).collect();
+        let r = search(&items(), &Usage::default(), "vis", None, &files, true);
+        assert!(r.len() <= MAX_ROWS);
+        // The busy group doesn't push the apps out.
+        assert!(r.sections.iter().any(|s| s.title == "Applications"));
+    }
+
     #[test]
     fn web_search_is_encoded() {
-        let r = search(&items(), &Usage::default(), "a&b c", None);
+        let r = search(&items(), &Usage::default(), "a&b c", None, &[], true);
         let web = &r.sections.last().unwrap().hits[0];
         assert_eq!(web.action, Action::Web("https://www.google.com/search?q=a%26b+c".into()));
     }

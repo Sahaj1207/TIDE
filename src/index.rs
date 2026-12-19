@@ -121,7 +121,12 @@ fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Receiver<Job>) {
                 }
             }
             Job::Icon(icon, size) => {
+                let t = std::time::Instant::now();
                 let bgra = load_icon(&icon, size).unwrap_or_default();
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                if ms > 150.0 || bgra.is_empty() {
+                    crate::info!("icon: {} in {ms:.0} ms", if bgra.is_empty() { "none" } else { "slow" });
+                }
                 let p = Box::into_raw(Box::new(Pixels { icon, size, bgra }));
                 unsafe {
                     if !PostMessageW(hwnd, icon_msg, WPARAM(0), LPARAM(p as isize)).as_bool() {
@@ -303,41 +308,75 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
             Icon::App(id) => format!("shell:AppsFolder\\{id}"),
             Icon::File(p) => p.clone(),
         };
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        let factory: IShellItemImageFactory = item.cast().ok()?;
-        let bitmap = factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_ICONONLY).ok()?;
-        let mut ds = DIBSECTION::default();
-        let got = GetObjectW(bitmap, std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
-        let result = (|| {
-            if got == 0 || ds.dsBm.bmBits.is_null() || ds.dsBm.bmBitsPixel != 32 {
+        let item: IShellItem = match SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::info!("icon: no item ({:#x})", e.code().0);
                 return None;
             }
-            let (w, h, stride) = (ds.dsBm.bmWidth as usize, ds.dsBm.bmHeight as usize, ds.dsBm.bmWidthBytes as usize);
-            let bits = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, stride * h);
-            let bottom_up = ds.dsBmih.biHeight > 0;
-            let n = size as usize;
-            let mut out = vec![0u8; n * n * 4];
-            for y in 0..h.min(n) {
-                let src = if bottom_up { h - 1 - y } else { y };
-                let row = &bits[src * stride..src * stride + w.min(n) * 4];
-                out[y * n * 4..y * n * 4 + row.len()].copy_from_slice(row);
+        };
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        // Apps by their icon; files by a thumbnail where there is one
+        // (pictures, PDFs), as Spotlight shows them, else their type's icon.
+        let tries: &[SIIGBF] = match icon {
+            Icon::App(_) => &[SIIGBF_ICONONLY],
+            Icon::File(_) => &[SIIGBF(0), SIIGBF_ICONONLY],
+        };
+        tries.iter().find_map(|&flags| image(&factory, size, flags))
+    }
+}
+
+/// One image from the shell, as `size` px square premultiplied BGRA.
+unsafe fn image(factory: &IShellItemImageFactory, size: u32, flags: SIIGBF) -> Option<Vec<u8>> {
+    let bitmap = match factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, flags) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::info!("icon: no image with flags {} ({:#x})", flags.0, e.code().0);
+            return None;
+        }
+    };
+    let mut ds = DIBSECTION::default();
+    let got = GetObjectW(bitmap, std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
+    let result = (|| {
+        if got == 0 || ds.dsBm.bmBits.is_null() || ds.dsBm.bmBitsPixel != 32 {
+            return None;
+        }
+        let (w, h, stride) = (ds.dsBm.bmWidth as usize, ds.dsBm.bmHeight as usize, ds.dsBm.bmWidthBytes as usize);
+        let bits = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, stride * h);
+        let bottom_up = ds.dsBmih.biHeight > 0;
+        let n = size as usize;
+        let mut out = vec![0u8; n * n * 4];
+        let mut opaque = vec![false; n * n];
+        // A thumbnail can be narrower or shorter than asked: centre it.
+        let (ox, oy) = (n.saturating_sub(w) / 2, n.saturating_sub(h) / 2);
+        for y in 0..h.min(n) {
+            let src = if bottom_up { h - 1 - y } else { y };
+            let row = &bits[src * stride..src * stride + w.min(n) * 4];
+            let at = (y + oy) * n * 4 + ox * 4;
+            out[at..at + row.len()].copy_from_slice(row);
+            for x in 0..w.min(n) {
+                opaque[(y + oy) * n + ox + x] = true;
             }
+        }
+        if out.chunks_exact(4).all(|p| p[3] == 0) {
+            // A picture with no alpha at all (thumbnails often): solid.
+            for (p, o) in out.chunks_exact_mut(4).zip(&opaque) {
+                p[3] = if *o { 255 } else { 0 };
+            }
+        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
             // Windows hands back either straight or premultiplied alpha;
             // a colour brighter than its alpha means straight.
-            let straight = out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
-            if straight {
-                for p in out.chunks_exact_mut(4) {
-                    let a = p[3] as u32;
-                    for c in &mut p[..3] {
-                        *c = ((*c as u32 * a + 127) / 255) as u8;
-                    }
+            for p in out.chunks_exact_mut(4) {
+                let a = p[3] as u32;
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * a + 127) / 255) as u8;
                 }
             }
-            Some(out)
-        })();
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        result
-    }
+        }
+        Some(out)
+    })();
+    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+    result
 }
 
 /// The default web browser's program, for the "Search the web" icon.

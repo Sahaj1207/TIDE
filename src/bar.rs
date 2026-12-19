@@ -656,7 +656,7 @@ impl Bar {
         let s = self.scale;
         let (x, y, w, ph) = self.panel_rect().unwrap();
         // The content surface is made at the tallest a panel gets, once.
-        let tallest = (2.0 * PANEL_PAD + 4.0 * HEADER_H + 12.0 * ROW_H) * s;
+        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H) * s;
         self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, ph, PANEL_RADIUS * s, s, tallest)?;
         self.panel.root.SetIsVisible(true)?;
         if was <= 0.0 {

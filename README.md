@@ -11,14 +11,18 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   elsewhere closes and focus goes back where it was.
 - Typing finds every app in Start (desktop and Store apps), Settings pages
   (by name and by the words people use: "wallpaper", "bluetooth",
-  "uninstall"), sums ("12*7+3" = 87, Enter copies it) and a web search.
-  Results show in a glass panel under the bar, grouped as Top Hit,
-  Applications, Settings and Web, with the apps' own icons.
+  "uninstall"), files and folders (by name, and from three letters by
+  what's inside documents, through the Windows Search index), sums
+  ("12*7+3" = 87, Enter copies it) and a web search. Results show in a
+  glass panel under the bar, grouped as Top Hit, Applications, Settings,
+  Documents, Folders and Web, with apps' icons and files' thumbnails, at
+  most ten rows. Files in app data, caches, build output and hidden folders
+  are left out, and so are files the index lists but that are gone.
 - Matching ranks like Spotlight: whole name, start, start of a word,
   initials ("vsc"), program names ("taskmgr"). It learns: what you open
   after typing something comes first the next time you type it.
-- Up/Down choose (Ctrl+Up/Down jump between groups), Enter opens, hovering
-  and clicking work too.
+- Up/Down choose (Ctrl+Up/Down jump between groups), Enter opens,
+  Ctrl+Enter shows a file in Explorer; hovering and clicking work too.
 - The field edits like a Mac text field: word moves and deletes with Ctrl,
   Shift to select, double-click a word, Ctrl+Z/Ctrl+Shift+Z in typing runs,
   cut/copy/paste, emoji kept whole, input methods placed at the caret.
@@ -33,8 +37,9 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 | CPU while closed | 0 |
 | Opening with results showing | ~3.5 ms of work, ready in ~12 ms |
 | Searching | under 1 ms per keystroke (157 apps, 50 Settings pages) |
+| Finding files | ~40 ms by name, then ~30 ms more by contents, off the window's thread |
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
-| Memory | ~50-59 MB while the capture is warm (3 min after closing); 27 MB of it is the graphics driver |
+| Memory | ~60-68 MB while the capture is warm (3 min after closing); 27 MB of it is the graphics driver |
 
 ## Build and run
 
@@ -43,7 +48,7 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
 Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 (stand-in desktop, so the glass shows in screenshots), `--bench N`,
-`--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`. The log is at
+`--files` (file results on the stage too), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`. The log is at
 `%LOCALAPPDATA%\TIDE\tide.log`.
 
 ## Layout
@@ -52,6 +57,7 @@ Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 - `src/bar.rs`: the bar's visuals, text drawing, open/close animation
 - `src/text.rs`: the text field's editing (unit-tested)
 - `src/index.rs`: the Apps folder, Settings pages, icons, what was opened
+- `src/files.rs`: files and folders from the Windows Search index
 - `src/rank.rs`: how well a name matches (unit-tested)
 - `src/search.rs`: grouped results (unit-tested)
 - `src/calc.rs`: the calculator answer (unit-tested)

@@ -23,6 +23,7 @@
 
 mod bar;
 mod calc;
+mod files;
 mod index;
 mod lens;
 mod log;
@@ -62,6 +63,8 @@ const WM_TEST_KEY: u32 = WM_APP + 8;
 const WM_INDEX: u32 = WM_APP + 9;
 /// An icon is ready: lparam = Box<index::Pixels>.
 const WM_ICON: u32 = WM_APP + 10;
+/// Files found: lparam = Box<files::Found>.
+const WM_FILES: u32 = WM_APP + 11;
 /// Apps installed since are found when the bar opens after this long.
 const REINDEX_AFTER_S: u64 = 5 * 60;
 const HOTKEY: i32 = 1;
@@ -127,6 +130,10 @@ struct App {
     /// The default browser's program, for the web search's icon.
     browser: Option<String>,
     results: search::Results,
+    file_search: files::FileSearch,
+    /// Files from the index, and the search they were found for.
+    files: Vec<files::FileHit>,
+    files_for: String,
     /// What the results are for.
     searched: Option<String>,
     selected: usize,
@@ -256,7 +263,11 @@ impl App {
         let query = self.field.string();
         if self.searched.as_deref() != Some(query.as_str()) {
             let t = Instant::now();
-            self.results = search::search(&self.items, &self.usage, &query, self.browser.as_deref());
+            let typed = query.trim();
+            if typed.chars().count() >= 2 && calc::answer(typed).is_none() && self.stage_files() {
+                self.file_search.search(typed);
+            }
+            self.results = self.find(&query);
             self.selected = 0;
             self.mouse_at = cursor();
             self.searched = Some(query);
@@ -266,6 +277,35 @@ impl App {
             }
         }
         self.draw_results();
+    }
+
+    fn find(&self, query: &str) -> search::Results {
+        let fresh = self.files_for == query.trim();
+        search::search(&self.items, &self.usage, query, self.browser.as_deref(), &self.files, fresh)
+    }
+
+    /// Files from the index for the stage too (its screenshots show file
+    /// names), only when asked with --files.
+    fn stage_files(&self) -> bool {
+        self.stage.is_none() || std::env::args().any(|a| a == "--files")
+    }
+
+    /// Files arrived: show them, keeping the chosen row chosen.
+    fn files_found(&mut self, found: files::Found) {
+        let query = self.field.string();
+        if found.query != query.trim() {
+            return;
+        }
+        info!("files: {} found ({} by contents)", found.hits.len(), found.hits.iter().filter(|h| h.by_content).count());
+        self.files = found.hits;
+        self.files_for = found.query;
+        // A row chosen by the user stays chosen; otherwise the Top Hit is.
+        let chosen = (self.selected > 0).then(|| self.results.hit(self.selected).map(|h| h.action.clone())).flatten();
+        self.results = self.find(&query);
+        self.selected = chosen.and_then(|a| (0..self.results.len()).find(|&i| self.results.hit(i).map(|h| h.action == a).unwrap_or(false))).unwrap_or(0);
+        if self.state == State::Shown {
+            self.draw_results();
+        }
     }
 
     fn draw_results(&mut self) {
@@ -348,6 +388,13 @@ impl App {
                 launch(target);
                 Some(false)
             }
+            search::Action::File(path) => {
+                self.usage.record(&format!("file:{path}"), &query);
+                self.usage.save();
+                info!("open a file");
+                launch(path);
+                Some(false)
+            }
             search::Action::Copy(text) => {
                 set_clipboard(self.hwnd, &text);
                 info!("copied a calculator answer");
@@ -359,6 +406,13 @@ impl App {
                 Some(false)
             }
         }
+    }
+
+    /// Show the chosen file in Explorer, as Cmd+Return shows it in Finder.
+    fn reveal_selected(&mut self) -> bool {
+        let Some(search::Action::File(path)) = self.results.hit(self.selected).map(|h| h.action.clone()) else { return false };
+        launch_with("explorer.exe".to_string(), format!("/select,\"{path}\""));
+        true
     }
 
     /// Mac glass for both pieces, each from its own brush.
@@ -684,12 +738,18 @@ fn get_clipboard(hwnd: HWND) -> Option<String> {
 /// Open a file, app (shell:AppsFolder\\id), Settings page or web address,
 /// off the window's thread (some take a moment to start).
 fn launch(target: String) {
+    launch_with(target, String::new());
+}
+
+fn launch_with(target: String, params: String) {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = windows::Win32::UI::Shell::ShellExecuteW(HWND(0), w!("open"), &HSTRING::from(target.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        let p = HSTRING::from(params.as_str());
+        let params = if params.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) };
+        let r = windows::Win32::UI::Shell::ShellExecuteW(HWND(0), w!("open"), &HSTRING::from(target.as_str()), params, PCWSTR::null(), SW_SHOWNORMAL);
         if r.0 <= 32 {
             elog!("couldn't open {target} ({})", r.0);
         }
@@ -759,6 +819,13 @@ fn modifiers() -> (bool, bool) {
 }
 
 fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    if vk == VK_RETURN && ctrl {
+        // Ctrl+Enter shows a file in Explorer.
+        if with_app(|app| app.reveal_selected()) == Some(true) {
+            close(hwnd, false);
+        }
+        return true;
+    }
     if vk == VK_RETURN {
         // Open the chosen result; focus goes back only if nothing opened.
         let restore = with_app(|app| app.open_selected()).flatten().unwrap_or(true);
@@ -820,8 +887,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                // Clicked elsewhere: close, leaving focus where the click went.
-                PostMessageW(hwnd, WM_CLOSE_BAR, WPARAM(0), LPARAM(0));
+                // Clicked elsewhere: close, leaving focus where the click
+                // went. Not on the stand-in desktop, so a test keeps its bar
+                // whatever else is used meanwhile.
+                let (shown, stage) = with_app(|a| (a.state == State::Shown, a.stage.is_some())).unwrap_or((false, false));
+                if shown && !stage {
+                    info!("closed: another window took the focus");
+                    PostMessageW(hwnd, WM_CLOSE_BAR, WPARAM(0), LPARAM(0));
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -967,6 +1040,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 info!("memory with index {:.1} MB", memory_mb());
             });
+            LRESULT(0)
+        }
+        WM_FILES => {
+            let found = *Box::from_raw(lparam.0 as *mut files::Found);
+            with_app(|app| app.files_found(found));
             LRESULT(0)
         }
         WM_ICON => {
@@ -1176,7 +1254,7 @@ fn main() -> windows::core::Result<()> {
             let (work, s) = monitor_frame(active_monitor());
             let (x, y) = placement(work, s);
             // The stage leaves room for the tallest results panel.
-            let rect = RECT { left: x, top: y, right: x + ((bar::BAR_W + 2.0 * bar::MARGIN) * s) as i32, bottom: y + ((bar::BAR_H + 2.0 * bar::MARGIN + 560.0) * s) as i32 };
+            let rect = RECT { left: x, top: y, right: x + ((bar::BAR_W + 2.0 * bar::MARGIN) * s) as i32, bottom: y + ((bar::BAR_H + 2.0 * bar::MARGIN + 600.0) * s) as i32 };
             window = rect;
             scale = s;
             let pad = (160.0 * s) as i32;
@@ -1215,6 +1293,9 @@ fn main() -> windows::core::Result<()> {
             worker: index::Worker::start(hwnd, WM_INDEX, WM_ICON),
             browser: index::browser(),
             results: search::Results::default(),
+            file_search: files::FileSearch::start(hwnd, WM_FILES),
+            files: Vec::new(),
+            files_for: String::new(),
             searched: None,
             selected: 0,
             asked: Default::default(),
