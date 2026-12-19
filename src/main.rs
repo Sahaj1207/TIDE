@@ -1,31 +1,39 @@
-//! TIDE: a Mac-style launcher for Windows. Phase 1: the bar.
+//! TIDE: a Mac-style launcher for Windows.
 //!
 //! One hidden window stays ready; Alt+Space shows it in the same frame,
-//! with the text field focused. Esc clears the text, then closes; clicking
-//! elsewhere closes. Mac glass comes from FLOAT's renderer (lens.rs).
+//! with the text field focused. Typing finds apps, Settings pages, sums
+//! and web searches (search.rs); arrows choose, Enter opens. Esc clears
+//! the text, then closes; clicking elsewhere closes. Mac glass comes from
+//! FLOAT's renderer (lens.rs).
 //!
 //! Running tide.exe again talks to the running copy:
 //!   tide                 show or hide the bar
 //!   tide --show | --hide | --quit
 //!   tide --type "text"   type into the bar (for tests: no real keyboard)
 //!   tide --key NAME      press a key in the bar: esc, enter, left, right,
-//!                        home, end, back, del, selectall, wordleft, undo
+//!                        up, down, home, end, back, del, selectall,
+//!                        wordleft, undo
 //! Starting options:
 //!   --stage              draw over a stand-in desktop (glass visible in screenshots)
 //!   --bench N            open and close N times, then log the timings
 //!   --light              light appearance for the stage
+//!   --query TEXT         start with TEXT typed
 
 #![windows_subsystem = "windows"]
 
 mod bar;
+mod calc;
+mod index;
 mod lens;
 mod log;
+mod rank;
+mod search;
 mod stage;
 mod text;
 
 use std::cell::RefCell;
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
@@ -50,6 +58,12 @@ const WM_SHOW_BAR: u32 = WM_APP + 6;
 const WM_QUIT_TIDE: u32 = WM_APP + 7;
 /// A key from `tide --key`: wparam = virtual key, lparam bit 0 = Ctrl, bit 1 = Shift.
 const WM_TEST_KEY: u32 = WM_APP + 8;
+/// The app index is ready: lparam = Box<Vec<index::Item>>.
+const WM_INDEX: u32 = WM_APP + 9;
+/// An icon is ready: lparam = Box<index::Pixels>.
+const WM_ICON: u32 = WM_APP + 10;
+/// Apps installed since are found when the bar opens after this long.
+const REINDEX_AFTER_S: u64 = 5 * 60;
 const HOTKEY: i32 = 1;
 const BENCH_TIMER: usize = 2;
 /// Stops the capture once the bar has been closed for a while.
@@ -106,6 +120,22 @@ struct App {
     motion: bool,
     /// The bar is shown but waits for its first Mac glass frame to fade in.
     waiting_for_glass: bool,
+    items: Vec<index::Item>,
+    indexed_at: Option<Instant>,
+    usage: index::Usage,
+    worker: index::Worker,
+    /// The default browser's program, for the web search's icon.
+    browser: Option<String>,
+    results: search::Results,
+    /// What the results are for.
+    searched: Option<String>,
+    selected: usize,
+    /// Icons asked for and not yet back.
+    asked: std::collections::HashSet<index::Icon>,
+    /// The pointer's last position on screen, so a list appearing or
+    /// changing under a still pointer doesn't move the selection.
+    mouse_at: POINT,
+    pressed_row: Option<usize>,
 }
 
 thread_local! {
@@ -177,22 +207,24 @@ fn active_monitor() -> HMONITOR {
     }
 }
 
-/// Where the window goes on `monitor`: centred, the bar a little above the
-/// upper third, as Spotlight sits.
-fn placement(monitor: HMONITOR) -> (RECT, f32) {
+/// `monitor`'s work area and display scale.
+fn monitor_frame(monitor: HMONITOR) -> (RECT, f32) {
     unsafe {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let scale = dx as f32 / 96.0;
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(monitor, &mut info);
-        let work = info.rcWork;
-        let (w, h) = bar::Bar::window_size(scale);
-        let x = work.left + ((work.right - work.left) - w) / 2;
-        let bar_top = work.top + ((work.bottom - work.top) as f32 * 0.24) as i32;
-        let y = bar_top - (bar::MARGIN * scale) as i32;
-        (RECT { left: x, top: y, right: x + w, bottom: y + h }, scale)
+        (info.rcWork, dx as f32 / 96.0)
     }
+}
+
+/// The window's top-left in `work`: centred, the bar a little above the
+/// upper third, as Spotlight sits. The window grows down from there.
+fn placement(work: RECT, scale: f32) -> (i32, i32) {
+    let w = ((bar::BAR_W + 2.0 * bar::MARGIN) * scale).round() as i32;
+    let x = work.left + ((work.right - work.left) - w) / 2;
+    let bar_top = work.top + ((work.bottom - work.top) as f32 * 0.24) as i32;
+    (x, bar_top - (bar::MARGIN * scale) as i32)
 }
 
 impl App {
@@ -200,9 +232,14 @@ impl App {
         lens::Tone { light: if self.bar.palette().dark { 0.0 } else { 1.0 }, tint: 0.45 }
     }
 
-    fn lens_shape(&self) -> lens::LensShape {
+    fn lens_shapes(&self) -> Vec<lens::LensShape> {
         let (x, y, w, h) = self.bar.rect();
-        lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: h / 2.0, bottom_radius: h / 2.0, power: 2.0 }
+        let mut shapes = vec![lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: h / 2.0, bottom_radius: h / 2.0, power: 2.0 }];
+        if let Some((x, y, w, h)) = self.bar.panel_rect() {
+            let r = 26.0 * self.scale;
+            shapes.push(lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: r, bottom_radius: r, power: 2.0 });
+        }
+        shapes
     }
 
     fn redraw(&mut self) {
@@ -210,19 +247,139 @@ impl App {
             elog!("draw failed: {}", e.message());
         }
         let _ = self.bar.blink();
+        self.refresh_results();
+    }
+
+    /// Search again if the text changed, then draw the results; the window
+    /// follows the panel's size.
+    fn refresh_results(&mut self) {
+        let query = self.field.string();
+        if self.searched.as_deref() != Some(query.as_str()) {
+            let t = Instant::now();
+            self.results = search::search(&self.items, &self.usage, &query, self.browser.as_deref());
+            self.selected = 0;
+            self.mouse_at = cursor();
+            self.searched = Some(query);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            if ms > 2.0 {
+                info!("search took {ms:.1} ms");
+            }
+        }
+        self.draw_results();
+    }
+
+    fn draw_results(&mut self) {
+        match self.bar.draw_results(&self.results, self.selected) {
+            Ok((resized, missing)) => {
+                let size = (self.bar.scale() * bar::ICON).round() as u32;
+                for icon in missing {
+                    if self.asked.insert(icon.clone()) {
+                        self.worker.icon(icon, size);
+                    }
+                }
+                if resized {
+                    self.fit_window();
+                }
+            }
+            Err(e) => elog!("results draw failed: {}", e.message()),
+        }
+    }
+
+    /// Size the window to the bar and panel, keeping its top-left.
+    fn fit_window(&mut self) {
+        let (w, h) = self.bar.window_size(self.scale);
+        self.window.right = self.window.left + w;
+        self.window.bottom = self.window.top + h;
+        if self.state != State::Hidden {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        if self.bar.using_lens || self.stage.is_some() {
+            self.render_glass();
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        if i != self.selected && i < self.results.len() {
+            self.selected = i;
+            self.draw_results();
+        }
+    }
+
+    /// Up or down a row, or with Ctrl a group, as Cmd+arrows on a Mac.
+    fn step(&mut self, down: bool, by_group: bool) {
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        let to = if by_group {
+            let starts = self.results.section_starts();
+            if down {
+                starts.iter().copied().find(|&s| s > self.selected).unwrap_or(self.selected)
+            } else {
+                // The start of this group, or of the one before.
+                let here = starts.iter().copied().filter(|&s| s <= self.selected).last().unwrap_or(0);
+                if here < self.selected { here } else { starts.iter().copied().filter(|&s| s < here).last().unwrap_or(0) }
+            }
+        } else if down {
+            (self.selected + 1).min(n - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        self.select(to);
+    }
+
+    /// Open the chosen result. Returns whether focus should go back to
+    /// where it was (true after copying, false when something opens).
+    fn open_selected(&mut self) -> Option<bool> {
+        let hit = self.results.hit(self.selected)?.clone();
+        let query = self.field.string();
+        match hit.action {
+            search::Action::Open(i) => {
+                let item = self.items.get(i)?.clone();
+                self.usage.record(&item.key(), &query);
+                self.usage.save();
+                let target = match item.kind {
+                    index::Kind::App => format!("shell:AppsFolder\\{}", item.target),
+                    index::Kind::Setting => item.target.clone(),
+                };
+                info!("open: {}", item.name);
+                launch(target);
+                Some(false)
+            }
+            search::Action::Copy(text) => {
+                set_clipboard(self.hwnd, &text);
+                info!("copied a calculator answer");
+                Some(true)
+            }
+            search::Action::Web(url) => {
+                info!("web search");
+                launch(url);
+                Some(false)
+            }
+        }
+    }
+
+    /// Mac glass for both pieces, each from its own brush.
+    fn use_lens_brushes(&mut self) {
+        let Some(lens) = self.lens.as_ref() else { return };
+        let (bx, by, _, _) = self.bar.rect();
+        let s = self.scale;
+        let (px, py) = (bar::MARGIN * s, (bar::MARGIN + bar::BAR_H + 8.0) * s);
+        let c = self.bar.compositor();
+        if let (Ok(a), Ok(b)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py)) {
+            let _ = self.bar.set_glass(Some((a, b)));
+        }
     }
 
     fn render_glass(&mut self) {
-        let shape = self.lens_shape();
+        let shapes = self.lens_shapes();
         let (window, scale, tone) = (self.window, self.scale, self.tone());
         let Some(lens) = self.lens.as_mut() else { return };
-        lens.render(window, &[shape], 0.0, scale, tone);
+        lens.render(window, &shapes, 0.0, scale, tone);
         if lens.ready() && !self.bar.using_lens {
-            let (x, y, _, _) = self.bar.rect();
-            lens.place(x, y);
-            if let Ok(brush) = lens.brush() {
-                let _ = self.bar.set_glass(Some(&brush));
-            }
+            self.use_lens_brushes();
             if let Some(at) = self.opened_at {
                 self.opening.glass = Some(at.elapsed().as_secs_f32() * 1000.0);
             }
@@ -244,19 +401,38 @@ impl App {
     fn prepare_show(&mut self, started: Instant) -> RECT {
         let mut marks = Marks::new();
         let monitor = active_monitor();
-        let (rect, scale) = match &self.stage {
-            Some(_) => (self.window, self.scale),
-            None => placement(monitor),
+        let scale_before = self.bar.scale();
+        let scale = match &self.stage {
+            Some(_) => self.scale,
+            None => {
+                let (work, scale) = monitor_frame(monitor);
+                let (x, y) = placement(work, scale);
+                self.window.left = x;
+                self.window.top = y;
+                scale
+            }
         };
-        self.window = rect;
         self.scale = scale;
         marks.mark("place");
         let _ = self.bar.layout(scale);
+        if self.bar.using_lens && (scale - scale_before).abs() > 1e-3 {
+            self.use_lens_brushes();
+        }
         marks.mark("layout");
         self.previous = unsafe { GetForegroundWindow() };
-        // Like Spotlight: the last search comes back, selected.
+        if self.stage.is_none() && self.indexed_at.map(|t| t.elapsed().as_secs() > REINDEX_AFTER_S).unwrap_or(false) {
+            self.indexed_at = Some(Instant::now());
+            self.worker.reindex();
+        }
+        // Like Spotlight: the last search comes back, selected, with its results.
         self.field.select_all();
+        self.selected = 0;
+        self.mouse_at = cursor();
         self.redraw();
+        let (w, h) = self.bar.window_size(scale);
+        self.window.right = self.window.left + w;
+        self.window.bottom = self.window.top + h;
+        let rect = self.window;
         marks.mark("draw");
         unsafe {
             let _ = KillTimer(self.hwnd, COOL_TIMER);
@@ -360,8 +536,11 @@ impl App {
                 f.clear();
             }
             VK_RETURN => {
-                info!("open: {:?} (search comes in phase 2)", f.string());
                 return Some(true);
+            }
+            VK_UP | VK_DOWN if !self.results.is_empty() => {
+                self.step(vk == VK_DOWN, ctrl);
+                return Some(false);
             }
             VK_LEFT => f.left(ctrl, shift),
             VK_RIGHT => f.right(ctrl, shift),
@@ -502,6 +681,21 @@ fn get_clipboard(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// Open a file, app (shell:AppsFolder\\id), Settings page or web address,
+/// off the window's thread (some take a moment to start).
+fn launch(target: String) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = windows::Win32::UI::Shell::ShellExecuteW(HWND(0), w!("open"), &HSTRING::from(target.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if r.0 <= 32 {
+            elog!("couldn't open {target} ({})", r.0);
+        }
+    });
+}
+
 fn show(hwnd: HWND) {
     let started = Instant::now();
     let Some((rect, bench)) = with_app(|app| (app.prepare_show(started), app.bench.is_some())) else { return };
@@ -544,6 +738,15 @@ fn toggle(hwnd: HWND) {
     }
 }
 
+/// The pointer's position on screen.
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
 /// Mouse position from lparam, in window px.
 fn mouse(lparam: LPARAM) -> (f32, f32) {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -556,6 +759,12 @@ fn modifiers() -> (bool, bool) {
 }
 
 fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    if vk == VK_RETURN {
+        // Open the chosen result; focus goes back only if nothing opened.
+        let restore = with_app(|app| app.open_selected()).flatten().unwrap_or(true);
+        close(hwnd, restore);
+        return true;
+    }
     let result = with_app(|app| {
         let r = app.key(vk, ctrl, shift);
         if r == Some(false) {
@@ -683,8 +892,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse(lparam);
             let outside = with_app(|app| {
+                if let Some(row) = app.bar.row_at(x, y) {
+                    app.select(row);
+                    app.pressed_row = Some(row);
+                    return false;
+                }
                 if !app.bar.contains(x, y) {
-                    return true;
+                    return !app.bar.on_glass(x, y);
                 }
                 let (bx, by, _, _) = app.bar.rect();
                 let at = app.bar.hit(&app.field, x - bx, y - by);
@@ -710,6 +924,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             let (x, y) = mouse(lparam);
             with_app(|app| {
+                // Hovering a result chooses it, as in Spotlight, but only
+                // when the mouse really moves.
+                let at = cursor();
+                if (at.x, at.y) != (app.mouse_at.x, app.mouse_at.y) && !app.dragging {
+                    app.mouse_at = at;
+                    if let Some(row) = app.bar.row_at(x, y) {
+                        app.select(row);
+                    }
+                }
                 if app.dragging {
                     let (bx, by, _, _) = app.bar.rect();
                     let at = app.bar.hit(&app.field, x - bx, y - by);
@@ -720,8 +943,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            with_app(|app| app.dragging = false);
+            let (x, y) = mouse(lparam);
+            let open = with_app(|app| {
+                app.dragging = false;
+                let pressed = app.pressed_row.take();
+                (pressed.is_some() && pressed == app.bar.row_at(x, y)).then(|| app.open_selected()).flatten()
+            })
+            .flatten();
             let _ = ReleaseCapture();
+            if let Some(restore) = open {
+                close(hwnd, restore);
+            }
+            LRESULT(0)
+        }
+        WM_INDEX => {
+            let items = *Box::from_raw(lparam.0 as *mut Vec<index::Item>);
+            with_app(|app| {
+                app.items = items;
+                app.indexed_at = Some(Instant::now());
+                app.searched = None;
+                if app.state == State::Shown {
+                    app.refresh_results();
+                }
+                info!("memory with index {:.1} MB", memory_mb());
+            });
+            LRESULT(0)
+        }
+        WM_ICON => {
+            let pixels = *Box::from_raw(lparam.0 as *mut index::Pixels);
+            with_app(|app| {
+                app.asked.remove(&pixels.icon);
+                app.bar.add_icon(pixels);
+                if app.state == State::Shown {
+                    app.draw_results();
+                }
+            });
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -853,6 +1109,9 @@ fn send_to_running(args: &[String]) -> bool {
                 "esc" => (VK_ESCAPE, 0),
                 "enter" => (VK_RETURN, 0),
                 "left" => (VK_LEFT, 0),
+                "up" => (VK_UP, 0),
+                "down" => (VK_DOWN, 0),
+                "groupdown" => (VK_DOWN, 1),
                 "right" => (VK_RIGHT, 0),
                 "home" => (VK_HOME, 0),
                 "end" => (VK_END, 0),
@@ -914,7 +1173,10 @@ fn main() -> windows::core::Result<()> {
         let (mut window, mut scale) = (RECT::default(), 1.0);
         if stage_mode {
             // Lay the stand-in desktop out around where the bar opens.
-            let (rect, s) = placement(active_monitor());
+            let (work, s) = monitor_frame(active_monitor());
+            let (x, y) = placement(work, s);
+            // The stage leaves room for the tallest results panel.
+            let rect = RECT { left: x, top: y, right: x + ((bar::BAR_W + 2.0 * bar::MARGIN) * s) as i32, bottom: y + ((bar::BAR_H + 2.0 * bar::MARGIN + 560.0) * s) as i32 };
             window = rect;
             scale = s;
             let pad = (160.0 * s) as i32;
@@ -947,8 +1209,23 @@ fn main() -> windows::core::Result<()> {
             bench: bench.map(|n| Bench { left: n, openings: Vec::new() }),
             motion: true,
             waiting_for_glass: false,
+            items: Vec::new(),
+            indexed_at: None,
+            usage: index::Usage::load(),
+            worker: index::Worker::start(hwnd, WM_INDEX, WM_ICON),
+            browser: index::browser(),
+            results: search::Results::default(),
+            searched: None,
+            selected: 0,
+            asked: Default::default(),
+            mouse_at: cursor(),
+            pressed_row: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        // `--query TEXT`: start with a search typed (for timing opens with results).
+        if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
+            with_app(|app| app.field.insert(q));
+        }
 
         // Alt+Space, as Spotlight's Cmd+Space. If another app holds it, say so.
         let hotkey = if RegisterHotKey(hwnd, HOTKEY, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).as_bool() {

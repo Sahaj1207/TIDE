@@ -39,7 +39,7 @@ use windows::Win32::System::WinRT::Composition::ICompositorInterop;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
-use windows::UI::Composition::{CompositionBrush, CompositionStretch, CompositionSurfaceBrush, Compositor};
+use windows::UI::Composition::{CompositionBrush, CompositionStretch, Compositor};
 
 const SHADER: &str = include_str!("lens.hlsl");
 
@@ -236,7 +236,7 @@ pub struct Lens {
     constants: ID3D11Buffer,
     swapchain: IDXGISwapChain1,
     size: (u32, u32),
-    brush: CompositionSurfaceBrush,
+    surface: windows::UI::Composition::ICompositionSurface,
     capture: Option<Capture>,
     /// The monitor's capture item, kept: making one takes Windows 60-100 ms.
     items: std::cell::RefCell<Vec<(isize, GraphicsCaptureItem)>>,
@@ -293,10 +293,6 @@ impl Lens {
             let dxgi: IDXGIDevice = device.cast()?;
             let swapchain = swapchain(&device, 8, 8)?;
             let surface = compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&swapchain)?;
-            let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            brush.SetHorizontalAlignmentRatio(0.0)?;
-            brush.SetVerticalAlignmentRatio(0.0)?;
             Ok(Lens {
                 device,
                 context,
@@ -307,7 +303,7 @@ impl Lens {
                 constants: constants.unwrap(),
                 swapchain,
                 size: (8, 8),
-                brush,
+                surface,
                 capture: None,
                 items: Default::default(),
                 notify,
@@ -317,15 +313,15 @@ impl Lens {
         }
     }
 
-    /// The glass, to paint visuals with. Its top-left is the island window's.
-    pub fn brush(&self) -> windows::core::Result<CompositionBrush> {
-        self.brush.cast()
-    }
-
-    /// Shift the brush for a visual whose top-left sits at (x, y) px in the
-    /// island window (0, 0 for one that covers it).
-    pub fn place(&self, x: f32, y: f32) {
-        let _ = self.brush.SetOffset(Vector2 { X: -x, Y: -y });
+    /// Another brush on the same glass, for a second visual whose top-left
+    /// sits at (x, y) px in the window.
+    pub fn brush_at(&self, compositor: &Compositor, x: f32, y: f32) -> windows::core::Result<CompositionBrush> {
+        let b = compositor.CreateSurfaceBrushWithSurface(&self.surface)?;
+        b.SetStretch(CompositionStretch::None)?;
+        b.SetHorizontalAlignmentRatio(0.0)?;
+        b.SetVerticalAlignmentRatio(0.0)?;
+        b.SetOffset(Vector2 { X: -x, Y: -y })?;
+        b.cast()
     }
 
     /// Running and drawn at least once, so the brush shows the glass.

@@ -1,0 +1,440 @@
+﻿//! What TIDE can find: every app in Start (desktop and Store apps alike,
+//! from Windows' own Apps folder), the Settings pages, plus what was used
+//! and with which search, so results learn the way Spotlight's do.
+//!
+//! A worker thread reads the Apps folder (about 100-300 ms, never on the
+//! window's thread) and loads app icons on request; it waits, costing
+//! nothing, the rest of the time.
+
+use crate::rank::{fold, Name};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{ComInterface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, DIBSECTION, HGDIOBJ};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    App,
+    Setting,
+}
+
+/// Something that can be opened.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub name: String,
+    pub kind: Kind,
+    /// An app's id in the Apps folder, or a Settings page's ms-settings: link.
+    pub target: String,
+    /// The name, then other words it answers to (the program's file name,
+    /// the package name, synonyms).
+    pub names: Vec<Name>,
+}
+
+impl Item {
+    /// The key it's remembered by.
+    pub fn key(&self) -> String {
+        match self.kind {
+            Kind::App => format!("app:{}", self.target),
+            Kind::Setting => format!("set:{}", self.target),
+        }
+    }
+
+    pub fn icon(&self) -> Icon {
+        match self.kind {
+            Kind::App => Icon::App(self.target.clone()),
+            Kind::Setting => Icon::App(SETTINGS_APP.to_string()),
+        }
+    }
+}
+
+/// Where an icon comes from.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Icon {
+    /// An app in the Apps folder.
+    App(String),
+    /// A file (the default browser's program).
+    File(String),
+}
+
+pub const SETTINGS_APP: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+pub const CALCULATOR_APP: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+
+/// An icon, ready to draw: premultiplied BGRA, `size` x `size`.
+pub struct Pixels {
+    pub icon: Icon,
+    pub size: u32,
+    pub bgra: Vec<u8>,
+}
+
+enum Job {
+    Index,
+    Icon(Icon, u32),
+}
+
+/// The worker. Results arrive as window messages: `index_msg` with a
+/// `Box<Vec<Item>>` in lparam, `icon_msg` with a `Box<Pixels>`.
+pub struct Worker {
+    jobs: Sender<Job>,
+}
+
+impl Worker {
+    pub fn start(hwnd: HWND, index_msg: u32, icon_msg: u32) -> Worker {
+        let (tx, rx) = channel();
+        let h = hwnd.0;
+        std::thread::spawn(move || work(HWND(h), index_msg, icon_msg, rx));
+        let w = Worker { jobs: tx };
+        w.reindex();
+        w
+    }
+
+    pub fn reindex(&self) {
+        let _ = self.jobs.send(Job::Index);
+    }
+
+    pub fn icon(&self, icon: Icon, size: u32) {
+        let _ = self.jobs.send(Job::Icon(icon, size));
+    }
+}
+
+fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Receiver<Job>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    while let Ok(job) = jobs.recv() {
+        match job {
+            Job::Index => {
+                let t = std::time::Instant::now();
+                let mut items = apps();
+                let n = items.len();
+                items.extend(settings());
+                crate::info!("indexed {n} apps in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+                let p = Box::into_raw(Box::new(items));
+                unsafe {
+                    if !PostMessageW(hwnd, index_msg, WPARAM(0), LPARAM(p as isize)).as_bool() {
+                        drop(Box::from_raw(p));
+                    }
+                }
+            }
+            Job::Icon(icon, size) => {
+                let bgra = load_icon(&icon, size).unwrap_or_default();
+                let p = Box::into_raw(Box::new(Pixels { icon, size, bgra }));
+                unsafe {
+                    if !PostMessageW(hwnd, icon_msg, WPARAM(0), LPARAM(p as isize)).as_bool() {
+                        drop(Box::from_raw(p));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn take_string(p: PWSTR) -> String {
+    unsafe {
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+/// Things in the Apps folder that aren't apps.
+fn is_noise(name: &str, target: &str) -> bool {
+    let n = name.to_lowercase();
+    let t = target.to_lowercase();
+    const NOT_APPS: [&str; 12] = [".url", ".txt", ".chm", ".pdf", ".htm", ".html", ".rtf", ".md", ".ini", ".log", ".hlp", ".xml"];
+    n.starts_with("uninstall") || n.contains(" uninstall") || n.ends_with(" readme") || n == "readme" || NOT_APPS.iter().any(|e| t.ends_with(e)) || t.starts_with("http")
+}
+
+/// Other words an app answers to: its program's name ("Code" for Visual
+/// Studio Code, "taskmgr" for Task Manager) or its package's.
+fn aliases(target: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let last = target.rsplit(['\\', '/']).next().unwrap_or(target);
+    if let Some(stem) = last.strip_suffix(".exe").or_else(|| last.strip_suffix(".EXE")) {
+        out.push(stem.to_string());
+    } else if let Some((package, _)) = target.split_once('!') {
+        // "Microsoft.WindowsCalculator_8wekyb3d8bbwe" -> "WindowsCalculator"
+        let base = package.split('_').next().unwrap_or(package);
+        if let Some(name) = base.rsplit('.').next() {
+            out.push(name.to_string());
+        }
+    }
+    let t = target.to_lowercase();
+    for (needle, words) in [
+        ("cmd.exe", "cmd command line"),
+        ("powershell", "terminal shell"),
+        ("windowsterminal", "terminal console cmd"),
+        ("control.exe", "control panel"),
+        ("regedit", "registry"),
+        ("snippingtool", "screenshot snip"),
+        ("screensketch", "screenshot snip"),
+        ("msedge", "browser web"),
+        ("chrome.exe", "browser web"),
+        ("firefox.exe", "browser web"),
+        ("windows.immersivecontrolpanel", "preferences system settings"),
+        ("windowsstore", "store apps"),
+        ("explorer", "finder files"),
+    ] {
+        if t.contains(needle) {
+            out.extend(words.split(' ').map(String::from));
+        }
+    }
+    out
+}
+
+/// The program a Start shortcut runs, if the item is one.
+fn link_target(item: &IShellItem) -> Option<String> {
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    // System.Link.TargetParsingPath
+    const KEY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2 };
+    unsafe {
+        let item2: IShellItem2 = item.cast().ok()?;
+        let p = item2.GetString(&KEY).ok()?;
+        let s = take_string(p);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Everything in Start, from Windows' Apps folder.
+fn apps() -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    unsafe {
+        let Ok(folder) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return items };
+        let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return items };
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 32] = Default::default();
+            let mut got = 0u32;
+            if list.Next(&mut batch, Some(&mut got)).is_err() || got == 0 {
+                break;
+            }
+            for item in batch.iter().take(got as usize).flatten() {
+                let (Ok(name), Ok(target)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
+                let (name, target) = (take_string(name), take_string(target));
+                if name.is_empty() || is_noise(&name, &target) || !seen.insert(name.to_lowercase()) {
+                    continue;
+                }
+                let mut names = vec![Name::new(&name)];
+                names.extend(aliases(&target).iter().map(|a| Name::new(a)));
+                // A Start shortcut's program ("Code" for Visual Studio Code,
+                // whose id doesn't say so).
+                if let Some(program) = link_target(item) {
+                    names.extend(aliases(&program).iter().map(|a| Name::new(a)));
+                }
+                items.push(Item { name, kind: Kind::App, target, names });
+            }
+        }
+    }
+    items
+}
+
+/// Settings pages: their name in Settings, and words people search with.
+fn settings() -> Vec<Item> {
+    const PAGES: &[(&str, &str, &str)] = &[
+        ("Display", "display", "screen resolution brightness scale monitor"),
+        ("Night light", "nightlight", "blue light warm"),
+        ("Sound", "sound", "audio volume speakers microphone output input"),
+        ("Notifications", "notifications", "alerts do not disturb"),
+        ("Focus", "quiethours", "do not disturb concentration"),
+        ("Power & battery", "powersleep", "battery sleep energy saver power mode"),
+        ("Storage", "storagesense", "disk space cleanup drive"),
+        ("Multitasking", "multitasking", "snap windows alt tab"),
+        ("Clipboard", "clipboard", "copy paste history"),
+        ("About", "about", "pc name specs version system info"),
+        ("Bluetooth & devices", "bluetooth", "bluetooth pair headphones devices"),
+        ("Printers & scanners", "printers", "printer scanner"),
+        ("Mouse", "mousetouchpad", "pointer cursor scroll"),
+        ("Touchpad", "devices-touchpad", "trackpad gestures"),
+        ("Typing", "typing", "keyboard autocorrect spelling"),
+        ("Wi-Fi", "network-wifi", "wifi wireless internet network"),
+        ("Network & internet", "network", "internet ethernet connection"),
+        ("VPN", "network-vpn", "vpn"),
+        ("Airplane mode", "network-airplanemode", "flight mode"),
+        ("Mobile hotspot", "network-mobilehotspot", "hotspot tethering share internet"),
+        ("Background", "personalization-background", "wallpaper desktop picture"),
+        ("Colors", "colors", "accent color dark mode light mode theme"),
+        ("Themes", "themes", "theme"),
+        ("Lock screen", "lockscreen", "lock screen"),
+        ("Start", "personalization-start", "start menu"),
+        ("Taskbar", "taskbar", "taskbar dock"),
+        ("Fonts", "fonts", "font typeface"),
+        ("Installed apps", "appsfeatures", "uninstall remove programs apps"),
+        ("Default apps", "defaultapps", "default browser open with"),
+        ("Startup apps", "startupapps", "login items startup"),
+        ("Optional features", "optionalfeatures", "features"),
+        ("Accounts", "accounts", "account user profile"),
+        ("Sign-in options", "signinoptions", "password pin windows hello fingerprint face"),
+        ("Date & time", "dateandtime", "clock time zone"),
+        ("Language & region", "regionlanguage", "language region keyboard layout"),
+        ("Gaming", "gaming-gamebar", "game bar xbox"),
+        ("Accessibility", "easeofaccess", "accessibility vision hearing"),
+        ("Text size", "easeofaccess-display", "bigger text font size"),
+        ("Contrast themes", "easeofaccess-highcontrast", "high contrast"),
+        ("Narrator", "easeofaccess-narrator", "screen reader voiceover"),
+        ("Magnifier", "easeofaccess-magnifier", "zoom"),
+        ("Privacy & security", "privacy", "privacy security permissions"),
+        ("Location", "privacy-location", "location gps"),
+        ("Camera", "privacy-webcam", "camera webcam permissions"),
+        ("Microphone", "privacy-microphone", "microphone permissions"),
+        ("Windows Security", "windowsdefender", "antivirus defender firewall virus"),
+        ("Windows Update", "windowsupdate", "update upgrade software update"),
+        ("Recovery", "recovery", "reset restore"),
+        ("Activation", "activation", "product key license"),
+        ("Developers", "developers", "developer mode"),
+    ];
+    PAGES
+        .iter()
+        .map(|(name, page, words)| {
+            let mut names = vec![Name::new(name)];
+            names.extend(words.split(' ').map(Name::new));
+            Item { name: name.to_string(), kind: Kind::Setting, target: format!("ms-settings:{page}"), names }
+        })
+        .collect()
+}
+
+/// An icon's pixels, `size` px square, premultiplied BGRA.
+fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let path = match icon {
+            Icon::App(id) => format!("shell:AppsFolder\\{id}"),
+            Icon::File(p) => p.clone(),
+        };
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let bitmap = factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_ICONONLY).ok()?;
+        let mut ds = DIBSECTION::default();
+        let got = GetObjectW(bitmap, std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
+        let result = (|| {
+            if got == 0 || ds.dsBm.bmBits.is_null() || ds.dsBm.bmBitsPixel != 32 {
+                return None;
+            }
+            let (w, h, stride) = (ds.dsBm.bmWidth as usize, ds.dsBm.bmHeight as usize, ds.dsBm.bmWidthBytes as usize);
+            let bits = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, stride * h);
+            let bottom_up = ds.dsBmih.biHeight > 0;
+            let n = size as usize;
+            let mut out = vec![0u8; n * n * 4];
+            for y in 0..h.min(n) {
+                let src = if bottom_up { h - 1 - y } else { y };
+                let row = &bits[src * stride..src * stride + w.min(n) * 4];
+                out[y * n * 4..y * n * 4 + row.len()].copy_from_slice(row);
+            }
+            // Windows hands back either straight or premultiplied alpha;
+            // a colour brighter than its alpha means straight.
+            let straight = out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+            if straight {
+                for p in out.chunks_exact_mut(4) {
+                    let a = p[3] as u32;
+                    for c in &mut p[..3] {
+                        *c = ((*c as u32 * a + 127) / 255) as u8;
+                    }
+                }
+            }
+            Some(out)
+        })();
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        result
+    }
+}
+
+/// The default web browser's program, for the "Search the web" icon.
+pub fn browser() -> Option<String> {
+    unsafe {
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, &HSTRING::from("https"), PCWSTR::null(), PWSTR(buf.as_mut_ptr()), &mut len).ok().ok()?;
+        let s = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// What was opened, how often, when, and after typing what.
+#[derive(Default)]
+pub struct Usage {
+    /// key -> (times opened, last opened, unix seconds)
+    opened: HashMap<String, (u32, u64)>,
+    /// (what was typed, key) -> times
+    queries: HashMap<(String, String), u32>,
+    dirty: bool,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn usage_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("TIDE").join("usage.tsv")
+}
+
+impl Usage {
+    pub fn load() -> Usage {
+        let mut u = Usage::default();
+        let Ok(text) = std::fs::read_to_string(usage_path()) else { return u };
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["o", key, count, last] => {
+                    u.opened.insert(key.to_string(), (count.parse().unwrap_or(1), last.parse().unwrap_or(0)));
+                }
+                ["q", query, key, count] => {
+                    u.queries.insert((query.to_string(), key.to_string()), count.parse().unwrap_or(1));
+                }
+                _ => {}
+            }
+        }
+        u
+    }
+
+    pub fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let mut out = String::new();
+        for (k, (c, t)) in &self.opened {
+            out.push_str(&format!("o\t{k}\t{c}\t{t}\n"));
+        }
+        for ((q, k), c) in &self.queries {
+            out.push_str(&format!("q\t{q}\t{k}\t{c}\n"));
+        }
+        let path = usage_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&path, out).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    /// `key` was opened after typing `query`.
+    pub fn record(&mut self, key: &str, query: &str) {
+        let e = self.opened.entry(key.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = now();
+        let q: String = fold(query.trim()).into_iter().collect();
+        if !q.is_empty() && !q.contains('\t') {
+            *self.queries.entry((q, key.to_string())).or_insert(0) += 1;
+        }
+        self.dirty = true;
+    }
+
+    /// Extra score from use: often and lately opened things rise within
+    /// their band; what was picked after typing this before rises above it.
+    pub fn boost(&self, key: &str, query: &[char]) -> u32 {
+        let mut b = 0.0f32;
+        if let Some(&(count, last)) = self.opened.get(key) {
+            let days = now().saturating_sub(last) as f32 / 86400.0;
+            let recency = 1.0 / (1.0 + days / 14.0);
+            b += (30.0 * (1.0 + count as f32).ln() * (0.4 + 0.6 * recency)).min(90.0);
+        }
+        let q: String = query.iter().collect();
+        let learned: u32 = self.queries.iter().filter(|((typed, k), _)| k == key && typed.starts_with(&q)).map(|(_, c)| *c).sum();
+        if learned > 0 {
+            b += 250.0 + (20.0 * (learned as f32).ln()).min(60.0);
+        }
+        b as u32
+    }
+}

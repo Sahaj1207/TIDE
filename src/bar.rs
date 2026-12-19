@@ -1,17 +1,22 @@
-//! The search bar, drawn by Windows' compositor.
+//! The search bar and its results, drawn by Windows' compositor.
 //!
-//! The visual tree, bottom to top, inside one container that the open and
-//! close animations scale and fade:
-//!   shadow  a soft drop shadow shaped like the capsule
+//! Two pieces of glass, built the same way (a `Slab`): the capsule with the
+//! search field, and under it the results panel. Each is, bottom to top:
+//!   shadow  a soft drop shadow in the piece's shape
 //!   glass   Mac glass (lens.rs) or, until it's ready, Windows' blur
 //!   tint    only over Windows' blur, so text stays readable
 //!   rim     a hairline edge, only over Windows' blur (Mac glass lights its own)
-//!   content the magnifier, the text, the selection (Direct2D + DirectWrite)
-//!   caret   its own visual, so it blinks without redrawing anything
+//!   content text and icons (Direct2D + DirectWrite)
+//! The caret is its own visual, so it blinks without redrawing anything.
+//! Both pieces sit in one container that the open and close animations
+//! scale and fade.
 //!
 //! Sizes are logical px (Apple's points), multiplied by the display scale.
 
+use crate::index::{Icon, Pixels};
+use crate::search::Results;
 use crate::text::Field;
+use std::collections::HashMap;
 use windows::core::{w, ComInterface, Result, HSTRING};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2, Vector3};
 use windows::Foundation::{Size, TimeSpan, TypedEventHandler};
@@ -24,6 +29,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -31,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// The bar: macOS 26's Spotlight field is a capsule about this size.
 pub const BAR_W: f32 = 680.0;
 pub const BAR_H: f32 = 56.0;
-/// Room around the bar for its shadow and the open animation.
+/// Room around the glass for its shadow and the open animation.
 pub const MARGIN: f32 = 44.0;
 const FONT: f32 = 22.0;
 /// The magnifier sits on the capsule's end-circle centre (concentric).
@@ -41,6 +47,22 @@ const TEXT_RIGHT: f32 = 24.0;
 const CARET_W: f32 = 2.0;
 const PLACEHOLDER: &str = "Search";
 
+/// The results panel, under the bar.
+const GAP: f32 = 8.0;
+const PANEL_RADIUS: f32 = 26.0;
+const PANEL_PAD: f32 = 8.0;
+const HEADER_H: f32 = 28.0;
+const ROW_H: f32 = 40.0;
+const ROW_INSET: f32 = 8.0;
+const ROW_RADIUS: f32 = 11.0;
+pub const ICON: f32 = 28.0;
+const ROW_ICON_X: f32 = 20.0;
+const ROW_TEXT_X: f32 = 58.0;
+const ROW_RIGHT: f32 = 20.0;
+const TITLE_SIZE: f32 = 15.0;
+const DETAIL_SIZE: f32 = 13.0;
+const HEADER_SIZE: f32 = 12.0;
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -48,6 +70,7 @@ pub struct Palette {
     secondary: D2D1_COLOR_F,
     placeholder: D2D1_COLOR_F,
     selection: D2D1_COLOR_F,
+    highlight: D2D1_COLOR_F,
     accent: Color,
     tint: Color,
     rim: Color,
@@ -59,8 +82,9 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 }
 
 impl Palette {
-    /// Apple's label colours for dark and light appearance; the caret and
-    /// selection take the Windows accent colour, as macOS takes its own.
+    /// Apple's label colours for dark and light appearance; the caret,
+    /// text selection and the chosen result take the Windows accent colour,
+    /// as macOS takes its own.
     pub fn new(dark: bool, accent: Color) -> Palette {
         let (ar, ag, ab) = (accent.R as f32 / 255.0, accent.G as f32 / 255.0, accent.B as f32 / 255.0);
         if dark {
@@ -70,6 +94,7 @@ impl Palette {
                 secondary: rgba(1.0, 1.0, 1.0, 0.55),
                 placeholder: rgba(1.0, 1.0, 1.0, 0.34),
                 selection: rgba(ar, ag, ab, 0.42),
+                highlight: rgba(ar, ag, ab, 0.92),
                 accent,
                 tint: Color { A: 150, R: 30, G: 30, B: 32 },
                 rim: Color { A: 46, R: 255, G: 255, B: 255 },
@@ -82,6 +107,7 @@ impl Palette {
                 secondary: rgba(0.0, 0.0, 0.0, 0.5),
                 placeholder: rgba(0.0, 0.0, 0.0, 0.3),
                 selection: rgba(ar, ag, ab, 0.3),
+                highlight: rgba(ar, ag, ab, 0.95),
                 accent,
                 tint: Color { A: 160, R: 246, G: 246, B: 248 },
                 rim: Color { A: 26, R: 0, G: 0, B: 0 },
@@ -91,39 +117,224 @@ impl Palette {
     }
 }
 
-pub struct Bar {
-    compositor: Compositor,
-    _target: DesktopWindowTarget,
-    bar: ContainerVisual,
+fn timespan(ms: f32) -> TimeSpan {
+    TimeSpan { Duration: (ms * 10_000.0) as i64 }
+}
+
+fn surface(graphics: &CompositionGraphicsDevice, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
+    graphics.CreateDrawingSurface(Size { Width: w.ceil().max(1.0), Height: h.ceil().max(1.0) }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
+}
+
+/// Draw on a composition surface with Direct2D, in px from its top-left.
+fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
+    unsafe {
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut offset = POINT::default();
+        let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let r = f(&dc);
+        let end = interop.EndDraw();
+        r.and(end)
+    }
+}
+
+/// One piece of glass: shadow, glass, tint, rim and content.
+struct Slab {
+    root: ContainerVisual,
     shadow_visual: SpriteVisual,
     shadow: DropShadow,
-    shadow_surface: CompositionDrawingSurface,
     glass: SpriteVisual,
     clip: CompositionRoundedRectangleGeometry,
-    fallback: CompositionBrush,
-    pub using_lens: bool,
     tint: SpriteVisual,
-    tint_brush: CompositionColorBrush,
     rim: ShapeVisual,
     rim_geometry: CompositionRoundedRectangleGeometry,
     rim_shape: CompositionSpriteShape,
     content: SpriteVisual,
     surface: CompositionDrawingSurface,
+    /// px: width, height, corner radius.
+    size: (f32, f32, f32),
+}
+
+impl Slab {
+    fn new(c: &Compositor, g: &CompositionGraphicsDevice, parent: &ContainerVisual, fallback: &CompositionBrush, tint: &CompositionColorBrush, rim: &CompositionColorBrush) -> Result<Slab> {
+        let root = c.CreateContainerVisual()?;
+        parent.Children()?.InsertAtTop(&root)?;
+
+        let shadow_visual = c.CreateSpriteVisual()?;
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
+        shadow_visual.SetShadow(&shadow)?;
+        root.Children()?.InsertAtTop(&shadow_visual)?;
+
+        let clip = c.CreateRoundedRectangleGeometry()?;
+        let glass = c.CreateSpriteVisual()?;
+        glass.SetBrush(fallback)?;
+        glass.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        root.Children()?.InsertAtTop(&glass)?;
+
+        let tint_visual = c.CreateSpriteVisual()?;
+        tint_visual.SetBrush(tint)?;
+        tint_visual.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        root.Children()?.InsertAtTop(&tint_visual)?;
+
+        let rim_visual = c.CreateShapeVisual()?;
+        let rim_geometry = c.CreateRoundedRectangleGeometry()?;
+        let rim_shape = c.CreateSpriteShapeWithGeometry(&rim_geometry)?;
+        rim_shape.SetStrokeBrush(rim)?;
+        rim_visual.Shapes()?.Append(&rim_shape)?;
+        root.Children()?.InsertAtTop(&rim_visual)?;
+
+        let content = c.CreateSpriteVisual()?;
+        root.Children()?.InsertAtTop(&content)?;
+
+        Ok(Slab {
+            root,
+            shadow_visual,
+            shadow,
+            glass,
+            clip,
+            tint: tint_visual,
+            rim: rim_visual,
+            rim_geometry,
+            rim_shape,
+            content,
+            surface: surface(g, 8.0, 8.0)?,
+            size: (0.0, 0.0, 0.0),
+        })
+    }
+
+    /// Place at (x, y) px in the window, `w` x `h` with corner `radius`.
+    /// The content surface is only made again when `content_h` (its
+    /// height, at least `h`) changes.
+    fn set_rect(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32, content_h: f32) -> Result<()> {
+        self.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        if self.size == (w, h, radius) {
+            return Ok(());
+        }
+        let size = Vector2 { X: w, Y: h };
+        self.root.SetSize(size)?;
+        self.clip.SetSize(size)?;
+        self.clip.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        for v in [&self.glass, &self.tint, &self.content, &self.shadow_visual] {
+            v.SetSize(size)?;
+        }
+        let hair = scale.max(1.0);
+        self.rim.SetSize(size)?;
+        self.rim_geometry.SetOffset(Vector2 { X: hair / 2.0, Y: hair / 2.0 })?;
+        self.rim_geometry.SetSize(Vector2 { X: w - hair, Y: h - hair })?;
+        self.rim_geometry.SetCornerRadius(Vector2 { X: radius - hair / 2.0, Y: radius - hair / 2.0 })?;
+        self.rim_shape.SetStrokeThickness(hair)?;
+        // A soft, deep shadow, as under macOS panels.
+        self.shadow.SetBlurRadius(42.0 * scale)?;
+        self.shadow.SetOffset(Vector3 { X: 0.0, Y: 14.0 * scale, Z: 0.0 })?;
+        let mask_surface = surface(g, w, h)?;
+        paint(&mask_surface, |dc| unsafe {
+            let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, radiusX: radius, radiusY: radius }, &black);
+            Ok(())
+        })?;
+        let mask = c.CreateSurfaceBrushWithSurface(&mask_surface)?;
+        mask.SetStretch(CompositionStretch::Fill)?;
+        self.shadow.SetMask(&mask)?;
+        let old = self.size;
+        self.size = (w, h, radius);
+        if (old.0 - w).abs() > 0.5 || self.surface_h() < content_h.max(h) - 0.5 {
+            self.surface = surface(g, w, content_h.max(h))?;
+            let brush = c.CreateSurfaceBrushWithSurface(&self.surface)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            self.content.SetBrush(&brush)?;
+        }
+        Ok(())
+    }
+
+    fn surface_h(&self) -> f32 {
+        self.surface.Size().map(|s| s.Height).unwrap_or(0.0)
+    }
+
+    fn set_glass(&self, brush: &CompositionBrush, lens: bool) -> Result<()> {
+        self.glass.SetBrush(brush)?;
+        // Mac glass carries its own tone and lit edge.
+        self.tint.SetIsVisible(!lens)?;
+        self.rim.SetIsVisible(!lens)
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let o = self.root.Offset().unwrap_or_default();
+        self.root.IsVisible().unwrap_or(false) && x >= o.X && y >= o.Y && x <= o.X + self.size.0 && y <= o.Y + self.size.1
+    }
+}
+
+/// Text formats at one display scale, in px.
+struct Fonts {
+    title: IDWriteTextFormat,
+    detail: IDWriteTextFormat,
+    header: IDWriteTextFormat,
+}
+
+fn text_format(dwrite: &IDWriteFactory, family: &HSTRING, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let f = dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f.SetTextAlignment(align)?;
+        // Long names end in an ellipsis rather than running out of the row.
+        let sign = dwrite.CreateEllipsisTrimmingSign(&f)?;
+        f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &sign)?;
+        Ok(f)
+    }
+}
+
+impl Fonts {
+    fn new(dwrite: &IDWriteFactory, scale: f32) -> Result<Fonts> {
+        let text = HSTRING::from("Segoe UI Variable Text");
+        Ok(Fonts {
+            title: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, TITLE_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            detail: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, DETAIL_SIZE * scale, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            header: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_SEMI_BOLD, HEADER_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        })
+    }
+}
+
+/// Where one result row is in the panel, px from its top.
+#[derive(Clone, Copy)]
+struct RowSpot {
+    top: f32,
+    bottom: f32,
+}
+
+pub struct Bar {
+    compositor: Compositor,
+    _target: DesktopWindowTarget,
     graphics: CompositionGraphicsDevice,
+    /// Everything; the open and close animations play on it.
+    whole: ContainerVisual,
+    field: Slab,
+    panel: Slab,
+    fallback: CompositionBrush,
+    pub using_lens: bool,
+    tint_brush: CompositionColorBrush,
+    rim_brush: CompositionColorBrush,
     caret: SpriteVisual,
     caret_brush: CompositionColorBrush,
     dwrite: IDWriteFactory,
     format: IDWriteTextFormat,
+    fonts: Option<Fonts>,
     round: ID2D1StrokeStyle,
     scale: f32,
     palette: Palette,
     /// How far the text is scrolled left, px.
     scroll: f32,
     batch: Option<CompositionScopedBatch>,
-}
-
-fn timespan(ms: f32) -> TimeSpan {
-    TimeSpan { Duration: (ms * 10_000.0) as i64 }
+    /// The panel's height (logical px), 0 when hidden.
+    panel_h: f32,
+    rows: Vec<RowSpot>,
+    /// Icons as they arrive, until drawn once (then they live as bitmaps).
+    icon_pixels: HashMap<Icon, Pixels>,
+    bitmaps: HashMap<Icon, Option<ID2D1Bitmap1>>,
 }
 
 impl Bar {
@@ -134,7 +345,7 @@ impl Bar {
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
 
-        // Direct2D on the app's one Direct3D device, for the text and the masks.
+        // Direct2D on the app's one Direct3D device, for text, icons and masks.
         let d2d_device = unsafe {
             let dxgi: IDXGIDevice = device.cast()?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -157,82 +368,47 @@ impl Bar {
             f
         };
 
-        let bar = compositor.CreateContainerVisual()?;
-        root.Children()?.InsertAtTop(&bar)?;
-
-        let shadow_visual = compositor.CreateSpriteVisual()?;
-        let shadow = compositor.CreateDropShadow()?;
-        let shadow_surface = graphics.CreateDrawingSurface(Size { Width: 8.0, Height: 8.0 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
-        let mask = compositor.CreateSurfaceBrushWithSurface(&shadow_surface)?;
-        mask.SetStretch(CompositionStretch::Fill)?;
-        shadow.SetMask(&mask)?;
-        shadow.SetColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
-        shadow_visual.SetShadow(&shadow)?;
-        bar.Children()?.InsertAtTop(&shadow_visual)?;
-
-        let clip = compositor.CreateRoundedRectangleGeometry()?;
-        let glass = compositor.CreateSpriteVisual()?;
+        let whole = compositor.CreateContainerVisual()?;
+        root.Children()?.InsertAtTop(&whole)?;
         let fallback: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
-        glass.SetBrush(&fallback)?;
-        glass.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip)?)?;
-        bar.Children()?.InsertAtTop(&glass)?;
-
-        let tint = compositor.CreateSpriteVisual()?;
         let tint_brush = compositor.CreateColorBrushWithColor(palette.tint)?;
-        tint.SetBrush(&tint_brush)?;
-        tint.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip)?)?;
-        bar.Children()?.InsertAtTop(&tint)?;
-
-        let rim = compositor.CreateShapeVisual()?;
-        let rim_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let rim_shape = compositor.CreateSpriteShapeWithGeometry(&rim_geometry)?;
-        rim_shape.SetStrokeBrush(&compositor.CreateColorBrushWithColor(palette.rim)?)?;
-        rim.Shapes()?.Append(&rim_shape)?;
-        bar.Children()?.InsertAtTop(&rim)?;
-
-        let content = compositor.CreateSpriteVisual()?;
-        let surface = graphics.CreateDrawingSurface(Size { Width: 8.0, Height: 8.0 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
-        let content_brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
-        content_brush.SetStretch(CompositionStretch::None)?;
-        content_brush.SetHorizontalAlignmentRatio(0.0)?;
-        content_brush.SetVerticalAlignmentRatio(0.0)?;
-        content.SetBrush(&content_brush)?;
-        bar.Children()?.InsertAtTop(&content)?;
+        let rim_brush = compositor.CreateColorBrushWithColor(palette.rim)?;
+        // The panel first, so the bar's shadow falls on it, not under it.
+        let panel = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
+        panel.root.SetIsVisible(false)?;
+        let field = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
 
         let caret = compositor.CreateSpriteVisual()?;
         let caret_brush = compositor.CreateColorBrushWithColor(palette.accent)?;
         caret.SetBrush(&caret_brush)?;
-        bar.Children()?.InsertAtTop(&caret)?;
+        field.root.Children()?.InsertAtTop(&caret)?;
 
-        bar.SetOpacity(0.0)?;
+        whole.SetOpacity(0.0)?;
         Ok(Bar {
             compositor,
             _target: target,
-            bar,
-            shadow_visual,
-            shadow,
-            shadow_surface,
-            glass,
-            clip,
+            graphics,
+            whole,
+            field,
+            panel,
             fallback,
             using_lens: false,
-            tint,
             tint_brush,
-            rim,
-            rim_geometry,
-            rim_shape,
-            content,
-            surface,
-            graphics,
+            rim_brush,
             caret,
             caret_brush,
             dwrite,
             format,
+            fonts: None,
             round,
             scale: 0.0,
             palette,
             scroll: 0.0,
             batch: None,
+            panel_h: 0.0,
+            rows: Vec::new(),
+            icon_pixels: HashMap::new(),
+            bitmaps: HashMap::new(),
         })
     }
 
@@ -244,23 +420,37 @@ impl Bar {
         self.palette
     }
 
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     /// The bar in window px: (left, top, width, height).
     pub fn rect(&self) -> (f32, f32, f32, f32) {
         let s = self.scale;
         (MARGIN * s, MARGIN * s, BAR_W * s, BAR_H * s)
     }
 
-    /// The window's size for a display `scale`, px.
-    pub fn window_size(scale: f32) -> (i32, i32) {
-        (((BAR_W + 2.0 * MARGIN) * scale).round() as i32, ((BAR_H + 2.0 * MARGIN) * scale).round() as i32)
+    /// The results panel in window px, if shown.
+    pub fn panel_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let s = self.scale;
+        (self.panel_h > 0.0).then(|| (MARGIN * s, (MARGIN + BAR_H + GAP) * s, BAR_W * s, self.panel_h * s))
+    }
+
+    /// The window's size for a display `scale`, px: room for the bar, the
+    /// panel when shown, and their shadows.
+    pub fn window_size(&self, scale: f32) -> (i32, i32) {
+        let panel = if self.panel_h > 0.0 { GAP + self.panel_h } else { 0.0 };
+        (((BAR_W + 2.0 * MARGIN) * scale).round() as i32, ((BAR_H + panel + 2.0 * MARGIN) * scale).round() as i32)
     }
 
     pub fn set_palette(&mut self, palette: Palette) -> Result<()> {
         self.palette = palette;
         self.tint_brush.SetColor(palette.tint)?;
-        self.rim_shape.SetStrokeBrush(&self.compositor.CreateColorBrushWithColor(palette.rim)?)?;
+        self.rim_brush.SetColor(palette.rim)?;
         self.caret_brush.SetColor(palette.accent)?;
-        self.shadow.SetOpacity(palette.shadow)?;
+        for slab in [&self.field, &self.panel] {
+            slab.shadow.SetOpacity(palette.shadow)?;
+        }
         Ok(())
     }
 
@@ -271,67 +461,37 @@ impl Bar {
         }
         self.scale = scale;
         let (x, y, w, h) = self.rect();
-        let size = Vector2 { X: w, Y: h };
-        self.bar.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-        self.bar.SetSize(size)?;
-        self.bar.SetCenterPoint(Vector3 { X: w / 2.0, Y: h / 2.0, Z: 0.0 })?;
-        let radius = Vector2 { X: h / 2.0, Y: h / 2.0 };
-        self.clip.SetSize(size)?;
-        self.clip.SetCornerRadius(radius)?;
-        for v in [&self.glass, &self.tint, &self.content, &self.shadow_visual] {
-            v.SetSize(size)?;
-        }
-        // The rim: a hairline just inside the edge.
-        let hair = (1.0 * scale).max(1.0);
-        self.rim.SetSize(size)?;
-        self.rim_geometry.SetOffset(Vector2 { X: hair / 2.0, Y: hair / 2.0 })?;
-        self.rim_geometry.SetSize(Vector2 { X: w - hair, Y: h - hair })?;
-        self.rim_geometry.SetCornerRadius(Vector2 { X: (h - hair) / 2.0, Y: (h - hair) / 2.0 })?;
-        self.rim_shape.SetStrokeThickness(hair)?;
-        // A soft, deep shadow, as under macOS panels.
-        self.shadow.SetBlurRadius(42.0 * scale)?;
-        self.shadow.SetOffset(Vector3 { X: 0.0, Y: 14.0 * scale, Z: 0.0 })?;
-        self.shadow.SetOpacity(self.palette.shadow)?;
-        let (pw, ph) = (w.ceil(), h.ceil());
-        self.shadow_surface = self.graphics.CreateDrawingSurface(Size { Width: pw, Height: ph }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
-        let mask = self.compositor.CreateSurfaceBrushWithSurface(&self.shadow_surface)?;
-        mask.SetStretch(CompositionStretch::Fill)?;
-        self.shadow.SetMask(&mask)?;
-        self.paint_mask(w, h)?;
-        self.surface = self.graphics.CreateDrawingSurface(Size { Width: pw, Height: ph }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
-        let brush = self.compositor.CreateSurfaceBrushWithSurface(&self.surface)?;
-        brush.SetStretch(CompositionStretch::None)?;
-        brush.SetHorizontalAlignmentRatio(0.0)?;
-        brush.SetVerticalAlignmentRatio(0.0)?;
-        self.content.SetBrush(&brush)?;
+        self.whole.SetCenterPoint(Vector3 { X: x + w / 2.0, Y: y + h / 2.0, Z: 0.0 })?;
+        self.field.set_rect(&self.compositor, &self.graphics, x, y, w, h, h / 2.0, scale, h)?;
+        self.field.shadow.SetOpacity(self.palette.shadow)?;
+        self.panel.shadow.SetOpacity(self.palette.shadow)?;
         self.caret.SetSize(Vector2 { X: (CARET_W * scale).round().max(1.0), Y: (FONT * 1.2 * scale).round() })?;
+        self.fonts = Some(Fonts::new(&self.dwrite, scale)?);
+        // Icons are drawn at their exact size: new scale, new icons.
+        self.bitmaps.clear();
+        self.icon_pixels.clear();
+        if self.panel_h > 0.0 {
+            let ph = self.panel_h;
+            self.panel_h = 0.0;
+            self.place_panel(ph)?;
+        }
         Ok(())
     }
 
-    /// The shadow's shape: a filled capsule.
-    fn paint_mask(&self, w: f32, h: f32) -> Result<()> {
-        unsafe {
-            let interop: ICompositionDrawingSurfaceInterop = self.shadow_surface.cast()?;
-            let mut offset = POINT::default();
-            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
-            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-            dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
-            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, radiusX: h / 2.0, radiusY: h / 2.0 }, &black);
-            interop.EndDraw()
-        }
-    }
-
-    /// Paint the glass with Mac glass (`Some`) or Windows' blur (`None`).
-    pub fn set_glass(&mut self, lens: Option<&CompositionBrush>) -> Result<()> {
-        match lens {
-            Some(brush) => self.glass.SetBrush(brush)?,
-            None => self.glass.SetBrush(&self.fallback)?,
+    /// Paint the glass with Mac glass (brushes for the bar and the panel)
+    /// or Windows' blur (`None`).
+    pub fn set_glass(&mut self, lens: Option<(CompositionBrush, CompositionBrush)>) -> Result<()> {
+        match &lens {
+            Some((bar, panel)) => {
+                self.field.set_glass(bar, true)?;
+                self.panel.set_glass(panel, true)?;
+            }
+            None => {
+                self.field.set_glass(&self.fallback, false)?;
+                self.panel.set_glass(&self.fallback, false)?;
+            }
         }
         self.using_lens = lens.is_some();
-        // Mac glass carries its own tone and lit edge.
-        self.tint.SetIsVisible(!self.using_lens)?;
-        self.rim.SetIsVisible(!self.using_lens)?;
         Ok(())
     }
 
@@ -369,8 +529,12 @@ impl Bar {
 
     /// Whether (x, y) window px is on the bar.
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        let (bx, by, w, h) = self.rect();
-        x >= bx && x <= bx + w && y >= by && y <= by + h
+        self.field.contains(x, y)
+    }
+
+    /// Whether (x, y) window px is on the bar or its results.
+    pub fn on_glass(&self, x: f32, y: f32) -> bool {
+        self.field.contains(x, y) || self.panel.contains(x, y)
     }
 
     /// Whether (x, y) bar px is over the text (the I-beam cursor shows there).
@@ -378,10 +542,20 @@ impl Bar {
         x >= self.text_left() - 4.0 * self.scale
     }
 
+    /// The result row under (x, y) window px.
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        let (px, py, pw, _) = self.panel_rect()?;
+        if !self.panel.contains(x, y) || x < px || x > px + pw {
+            return None;
+        }
+        let y = y - py;
+        self.rows.iter().position(|r| y >= r.top && y < r.bottom)
+    }
+
     /// Draw the magnifier, the text and the selection, and place the caret.
     pub fn draw(&mut self, field: &Field) -> Result<()> {
         let s = self.scale;
-        let (_, _, w, h) = self.rect();
+        let (_, _, _, h) = self.rect();
         let left = self.text_left();
         let width = self.text_width();
         let layout = self.layout_for(if field.is_empty() { &[] } else { field.text() })?;
@@ -406,36 +580,30 @@ impl Bar {
             self.scroll = self.scroll.clamp(0.0, (full - width + pad).max(0.0));
         }
 
-        unsafe {
-            let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
-            let mut offset = POINT::default();
-            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
-            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-            dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let p = self.palette;
-
+        let p = self.palette;
+        let scroll = self.scroll;
+        let round = self.round.clone();
+        let placeholder = if field.is_empty() { Some(self.layout_for(&PLACEHOLDER.encode_utf16().collect::<Vec<_>>())?) } else { None };
+        paint(&self.field.surface, |dc| unsafe {
             // The magnifier: a ring and a handle, SF Symbols' proportions.
             let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
             let r = 7.2 * s;
             let (mx, my) = (ICON_X * s - 1.6 * s, h / 2.0 - 1.6 * s);
-            dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: my }, radiusX: r, radiusY: r }, &secondary, 2.1 * s, &self.round);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: my }, radiusX: r, radiusY: r }, &secondary, 2.1 * s, &round);
             let d = std::f32::consts::FRAC_1_SQRT_2;
             dc.DrawLine(
                 D2D_POINT_2F { x: mx + r * d + 0.8 * s, y: my + r * d + 0.8 * s },
                 D2D_POINT_2F { x: mx + (r + 5.6 * s) * d + 0.8 * s, y: my + (r + 5.6 * s) * d + 0.8 * s },
                 &secondary,
                 2.4 * s,
-                &self.round,
+                &round,
             );
 
             dc.PushAxisAlignedClip(&D2D_RECT_F { left, top: 0.0, right: left + width, bottom: h }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let origin = D2D_POINT_2F { x: left - self.scroll, y: 0.0 };
-            if field.is_empty() {
-                let placeholder: Vec<u16> = PLACEHOLDER.encode_utf16().collect();
-                let ph = self.layout_for(&placeholder)?;
+            let origin = D2D_POINT_2F { x: left - scroll, y: 0.0 };
+            if let Some(ph) = &placeholder {
                 let brush = dc.CreateSolidColorBrush(&p.placeholder, None)?;
-                dc.DrawTextLayout(origin, &ph, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                dc.DrawTextLayout(origin, ph, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             } else {
                 if field.has_selection() {
                     let (a, b) = field.selection();
@@ -453,17 +621,179 @@ impl Bar {
                 dc.DrawTextLayout(origin, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
             dc.PopAxisAlignedClip();
-            interop.EndDraw()?;
-        }
+            Ok(())
+        })?;
 
         // The caret: hidden while text is selected, as on a Mac.
         let caret_h = (FONT * 1.2 * s).round();
-        let x = (left + cx - self.scroll - CARET_W * s / 2.0).round();
+        let x = (left + cx - scroll - CARET_W * s / 2.0).round();
         let y = (cm.top + (cm.height - caret_h) / 2.0).round().max(0.0).min(h - caret_h);
         self.caret.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.caret.SetIsVisible(!field.has_selection())?;
-        let _ = w;
         Ok(())
+    }
+
+    /// The panel's height for `results`, logical px (0: no panel).
+    pub fn panel_height(results: &Results) -> f32 {
+        if results.is_empty() {
+            return 0.0;
+        }
+        let sections = results.sections.iter().filter(|s| !s.hits.is_empty()).count() as f32;
+        2.0 * PANEL_PAD + sections * HEADER_H + results.len() as f32 * ROW_H
+    }
+
+    /// Show the panel `h` logical px tall (0 hides it). True if its size changed.
+    fn place_panel(&mut self, h: f32) -> Result<bool> {
+        if (h - self.panel_h).abs() < 0.01 {
+            return Ok(false);
+        }
+        let was = self.panel_h;
+        self.panel_h = h;
+        if h <= 0.0 {
+            self.panel.root.SetIsVisible(false)?;
+            return Ok(true);
+        }
+        let s = self.scale;
+        let (x, y, w, ph) = self.panel_rect().unwrap();
+        // The content surface is made at the tallest a panel gets, once.
+        let tallest = (2.0 * PANEL_PAD + 4.0 * HEADER_H + 12.0 * ROW_H) * s;
+        self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, ph, PANEL_RADIUS * s, s, tallest)?;
+        self.panel.root.SetIsVisible(true)?;
+        if was <= 0.0 {
+            // Fade in, settling down from just under the bar.
+            let ease: CompositionEasingFunction = self.compositor.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })?.cast()?;
+            let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrame(0.0, 0.0)?;
+            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+            fade.SetDuration(timespan(160.0))?;
+            self.panel.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            let slide = self.compositor.CreateVector3KeyFrameAnimation()?;
+            slide.InsertKeyFrame(0.0, Vector3 { X: x, Y: y - 6.0 * s, Z: 0.0 })?;
+            slide.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &ease)?;
+            slide.SetDuration(timespan(220.0))?;
+            self.panel.root.StartAnimation(&HSTRING::from("Offset"), &slide)?;
+        }
+        Ok(true)
+    }
+
+    /// An icon arrived from the worker.
+    pub fn add_icon(&mut self, pixels: Pixels) {
+        let want = (ICON * self.scale).round() as u32;
+        if pixels.size == want {
+            self.icon_pixels.insert(pixels.icon.clone(), pixels);
+        }
+    }
+
+    fn bitmap(&mut self, dc: &ID2D1DeviceContext, icon: &Icon, missing: &mut Vec<Icon>) -> Option<ID2D1Bitmap1> {
+        if let Some(b) = self.bitmaps.get(icon) {
+            return b.clone();
+        }
+        let Some(px) = self.icon_pixels.remove(icon) else {
+            missing.push(icon.clone());
+            return None;
+        };
+        let made = (!px.bgra.is_empty())
+            .then(|| unsafe {
+                dc.CreateBitmap2(
+                    D2D_SIZE_U { width: px.size, height: px.size },
+                    Some(px.bgra.as_ptr() as *const _),
+                    px.size * 4,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    },
+                )
+                .ok()
+            })
+            .flatten();
+        self.bitmaps.insert(icon.clone(), made.clone());
+        made
+    }
+
+    /// Draw `results` in the panel with `selected` highlighted, showing or
+    /// hiding the panel as needed. Returns whether the panel changed size
+    /// (the window must follow) and the icons still to load.
+    pub fn draw_results(&mut self, results: &Results, selected: usize) -> Result<(bool, Vec<Icon>)> {
+        let resized = self.place_panel(Self::panel_height(results))?;
+        self.rows.clear();
+        let mut missing = Vec::new();
+        if self.panel_h <= 0.0 {
+            return Ok((resized, missing));
+        }
+        let s = self.scale;
+        let p = self.palette;
+        let w = BAR_W * s;
+        let Some(fonts) = self.fonts.as_ref() else { return Ok((resized, missing)) };
+        let (title_f, detail_f, header_f) = (fonts.title.clone(), fonts.detail.clone(), fonts.header.clone());
+        let surface = self.panel.surface.clone();
+        let white = rgba(1.0, 1.0, 1.0, 1.0);
+        let white_soft = rgba(1.0, 1.0, 1.0, 0.78);
+
+        // Lay the rows out first.
+        let mut y = PANEL_PAD * s;
+        let mut headers = Vec::new();
+        for section in results.sections.iter().filter(|s| !s.hits.is_empty()) {
+            headers.push((section.title, y));
+            y += HEADER_H * s;
+            for _ in &section.hits {
+                self.rows.push(RowSpot { top: y, bottom: y + ROW_H * s });
+                y += ROW_H * s;
+            }
+        }
+        let rows = self.rows.clone();
+        let icon_px = (ICON * s).round();
+
+        // Icons, made into bitmaps before painting (bitmaps belong to the
+        // device, so any drawing context can make them).
+        let mut icons: Vec<Option<ID2D1Bitmap1>> = Vec::new();
+        paint(&surface, |dc| {
+            for i in 0..results.len() {
+                let icon = results.hit(i).and_then(|h| h.icon.clone());
+                icons.push(icon.and_then(|ic| self.bitmap(dc, &ic, &mut missing)));
+            }
+            unsafe {
+                let label = dc.CreateSolidColorBrush(&p.label, None)?;
+                let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
+                let highlight = dc.CreateSolidColorBrush(&p.highlight, None)?;
+                let white_b = dc.CreateSolidColorBrush(&white, None)?;
+                let white_soft_b = dc.CreateSolidColorBrush(&white_soft, None)?;
+                let placeholder = dc.CreateSolidColorBrush(&p.placeholder, None)?;
+                for (title, top) in &headers {
+                    let t: Vec<u16> = title.encode_utf16().collect();
+                    let rect = D2D_RECT_F { left: ROW_ICON_X * s, top: *top + 4.0 * s, right: w - ROW_RIGHT * s, bottom: *top + HEADER_H * s };
+                    dc.DrawText(&t, &header_f, &rect, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    let Some(hit) = results.hit(i) else { continue };
+                    let chosen = i == selected;
+                    if chosen {
+                        let rect = D2D_RECT_F { left: ROW_INSET * s, top: row.top, right: w - ROW_INSET * s, bottom: row.bottom };
+                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: ROW_RADIUS * s, radiusY: ROW_RADIUS * s }, &highlight);
+                    }
+                    let iy = (row.top + (ROW_H * s - icon_px) / 2.0).round();
+                    let ix = (ROW_ICON_X * s).round();
+                    let dest = D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };
+                    match &icons[i] {
+                        Some(bmp) => dc.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                        None => dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: 7.0 * s, radiusY: 7.0 * s }, &placeholder),
+                    }
+                    let title: Vec<u16> = hit.title.encode_utf16().collect();
+                    let detail: Vec<u16> = hit.detail.encode_utf16().collect();
+                    let right = w - ROW_RIGHT * s;
+                    let detail_w = if detail.is_empty() { 0.0 } else { 130.0 * s };
+                    let title_rect = D2D_RECT_F { left: ROW_TEXT_X * s, top: row.top, right: right - detail_w - 8.0 * s, bottom: row.bottom };
+                    dc.DrawText(&title, &title_f, &title_rect, if chosen { &white_b } else { &label }, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                    if !detail.is_empty() {
+                        let rect = D2D_RECT_F { left: right - detail_w, top: row.top, right, bottom: row.bottom };
+                        dc.DrawText(&detail, &detail_f, &rect, if chosen { &white_soft_b } else { &secondary }, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((resized, missing))
     }
 
     /// The caret's position in bar px, for the input method's window.
@@ -499,18 +829,18 @@ impl Bar {
         fade.InsertKeyFrame(0.0, opacity.0)?;
         fade.InsertKeyFrameWithEasingFunction(1.0, opacity.1, ease)?;
         fade.SetDuration(timespan(opacity.2))?;
-        self.bar.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+        self.whole.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
         match scale {
             Some((from, to, ms)) => {
                 let grow = self.compositor.CreateVector3KeyFrameAnimation()?;
                 grow.InsertKeyFrame(0.0, Vector3 { X: from, Y: from, Z: 1.0 })?;
                 grow.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: to, Y: to, Z: 1.0 }, ease)?;
                 grow.SetDuration(timespan(ms))?;
-                self.bar.StartAnimation(&HSTRING::from("Scale"), &grow)?;
+                self.whole.StartAnimation(&HSTRING::from("Scale"), &grow)?;
             }
             None => {
-                self.bar.StopAnimation(&HSTRING::from("Scale"))?;
-                self.bar.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+                self.whole.StopAnimation(&HSTRING::from("Scale"))?;
+                self.whole.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
             }
         }
         Ok(())
@@ -518,8 +848,8 @@ impl Bar {
 
     /// Shown but invisible, until `appear`.
     pub fn hold_hidden(&self) -> Result<()> {
-        self.bar.StopAnimation(&HSTRING::from("Opacity"))?;
-        self.bar.SetOpacity(0.0)
+        self.whole.StopAnimation(&HSTRING::from("Opacity"))?;
+        self.whole.SetOpacity(0.0)
     }
 
     /// Open: a quick fade while the bar settles from slightly smaller, the
