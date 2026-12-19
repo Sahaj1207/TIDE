@@ -53,6 +53,10 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   one size and the gaps are the icons' own margins, room under them for
   the dots, a round slab and a faint shadow. It takes its own room, so
   maximized windows reach down to its top and no further.
+- Sized as on a MacBook of the same size: its points are a Mac's
+  (macOS lays laptop screens out at about 5 points per mm; Windows at
+  125% on a 16" laptop at 4.5), worked out from the display's real size,
+  so the Dock takes the same share of the screen as on the Mac.
 - One bar, as on a Mac: `tide --taskbar hide` hides Windows' taskbar
   while the Dock runs (it's set to hide itself, and kept out of sight).
   Its setting from before is written down and put back whenever TIDE

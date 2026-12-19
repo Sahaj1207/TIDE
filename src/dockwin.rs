@@ -21,7 +21,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{CreateDCW, CreateRectRgn, DeleteDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, HMONITOR, HORZSIZE, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -132,13 +132,57 @@ fn primary() -> HMONITOR {
     unsafe { MonitorFromWindow(HWND(0), MONITOR_DEFAULTTOPRIMARY) }
 }
 
+/// The display's rect, work area and px per Dock point.
+///
+/// Dock sizes are a Mac's points, and a point should measure on screen
+/// what it measures on a MacBook of the same size: macOS lays its screens
+/// out at about 5.05 points per mm (a 16" MacBook Pro: 1728 points over
+/// 345 mm; a 13" Air: 1470 over 286), while Windows at 125% on a 16"
+/// laptop gives only 4.5. Without this the Dock would take 15% more of the
+/// screen than on the Mac. Displays that don't say their size keep
+/// Windows' own scale.
 fn monitor_rects(m: HMONITOR) -> (RECT, RECT, f32) {
     unsafe {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(m, &mut info);
-        (info.rcMonitor, info.rcWork, dx as f32 / 96.0)
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        GetMonitorInfoW(m, &mut info as *mut _ as *mut MONITORINFO);
+        let r = info.monitorInfo.rcMonitor;
+        let px_per_mm = {
+            let dc = CreateDCW(w!("DISPLAY"), PCWSTR(info.szDevice.as_ptr()), PCWSTR::null(), None);
+            let mm = if dc.0 != 0 { GetDeviceCaps(dc, HORZSIZE) } else { 0 };
+            if dc.0 != 0 {
+                let _ = DeleteDC(dc);
+            }
+            (mm > 100).then(|| (r.right - r.left) as f32 / mm as f32)
+        };
+        let windows_scale = dx as f32 / 96.0;
+        let scale = px_per_mm.map(|p| mac_scale(p, windows_scale)).unwrap_or(windows_scale);
+        (r, info.monitorInfo.rcWork, scale)
+    }
+}
+
+/// macOS's points per mm on its laptops' screens.
+const MAC_POINTS_PER_MM: f32 = 5.05;
+
+/// px per Mac point on a display with `px_per_mm`, near Windows' `scale`
+/// (kept within reason, for odd sizes a display may report).
+fn mac_scale(px_per_mm: f32, scale: f32) -> f32 {
+    (px_per_mm / MAC_POINTS_PER_MM).clamp(scale * 0.75, scale * 1.25)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_point_measures_what_it_does_on_a_mac() {
+        // 1920 px over 344 mm at 125%: 1.105 px per point, not 1.25.
+        let s = super::mac_scale(1920.0 / 344.0, 1.25);
+        assert!((s - 1.105).abs() < 0.01, "{s}");
+        // A 64 pt Dock tile then takes the screen's height as on a 16" MacBook Pro.
+        let on_mac = 64.0 / 1117.0;
+        let here = 64.0 * s / 1200.0;
+        assert!((here - on_mac).abs() / on_mac < 0.03, "{here} {on_mac}");
     }
 }
 
@@ -308,7 +352,9 @@ impl DockApp {
         let height = ((dock::HEADROOM + below) * s).round() as i32;
         let (left, right, bottom) = match &self.stage {
             Some(st) => {
-                self.scale = st.scale;
+                // The stage stands in for this display: the same points.
+                self.scale = scale;
+                let _ = st.scale;
                 (st.area.left, st.area.right, st.area.bottom.min(work.bottom) - (18.0 * st.scale) as i32)
             }
             None => {
