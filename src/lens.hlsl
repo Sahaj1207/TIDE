@@ -8,9 +8,12 @@
 // backgrounds the edge shows by shade instead of light. The tint, lit rim,
 // sheen and shadow are drawn on top by the compositor or the web view.
 //
+// The shapes join as liquid does (a smooth union, `merge` px wide): two
+// pieces closer than half of it flow into one, with a neck between them
+// that thins and snaps as they part, as Apple's glass pieces do.
+//
 // Everything is in physical px of the island window, whose top-left sits at
-// `origin` in the captured screen. Outside the shapes the plain (blurred)
-// screen is drawn: the compositor's clip decides what shows.
+// `origin` in the captured screen. Outside the shapes it's clear.
 
 cbuffer Lens : register(b0)
 {
@@ -28,6 +31,7 @@ cbuffer Lens : register(b0)
     float scale;        // px per logical px
     float tint;         // the Glass tint setting: 0.1 clear to 0.9 dense
     float edgeLight;    // strength of the lit edge (0 = none)
+    float merge;        // how far apart shapes still flow together, px
 };
 
 Texture2D screen : register(t0);
@@ -54,13 +58,23 @@ float shapeDistance(float2 p, float4 rect, float4 corner)
     return outer + min(max(q.x, q.y), 0.0) - r;
 }
 
+// The union of two distances, rounded over `k` px so near shapes melt
+// together (Inigo Quilez's polynomial smooth minimum).
+float smoothUnion(float a, float b, float k)
+{
+    if (k <= 0.0)
+        return min(a, b);
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
 float distanceAt(float2 p)
 {
     float d = 1e6;
     [unroll] for (int i = 0; i < 3; i++)
     {
         if (corners[i].w > 0.5)
-            d = min(d, shapeDistance(p, rects[i], corners[i]));
+            d = smoothUnion(d, shapeDistance(p, rects[i], corners[i]), merge);
     }
     return d;
 }
@@ -99,6 +113,11 @@ float4 ps(float4 position : SV_Position) : SV_Target
 {
     float2 p = position.xy;
     float d = distanceAt(p);
+    // Clear outside the glass (the slabs' own clips make the crisp edge;
+    // this only shows where pieces flow together between them).
+    float cover = saturate(1.0 - d);
+    if (cover <= 0.0)
+        return float4(0, 0, 0, 0);
     float depth = max(-d, 0.0);
     float2 n = outward(p);
 
@@ -154,5 +173,5 @@ float4 ps(float4 position : SV_Position) : SV_Target
         color += (1.0 - color) * k;
     }
 
-    return float4(saturate(color), 1.0);
+    return float4(saturate(color) * cover, cover);
 }

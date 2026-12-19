@@ -16,6 +16,7 @@
 
 use crate::index::{Icon, Pixels};
 use crate::search::Results;
+use crate::spring::Spring;
 use crate::text::Field;
 use std::collections::HashMap;
 use windows::core::{w, ComInterface, Result, HSTRING};
@@ -70,6 +71,98 @@ const CARD_MIN_H: f32 = 340.0;
 const CARD_PAD: f32 = 20.0;
 const FACT_H: f32 = 20.0;
 const FACT_LABEL_W: f32 = 74.0;
+
+/// What moves, and where it's heading. Lengths in logical px, except the
+/// highlight's (px in the panel).
+struct Motion {
+    panel_on: bool,
+    panel_leaving: bool,
+    /// The panel's height.
+    panel_grow: Spring,
+    /// How far above its place the panel is (negative: tucked under the bar).
+    panel_drop: Spring,
+    card_on: bool,
+    card_leaving: bool,
+    card_grow: Spring,
+    /// How far left of its place the card is (negative: under the panel).
+    card_slide: Spring,
+    highlight_on: bool,
+    highlight_y: Spring,
+    /// Which results the highlight is moving over.
+    signature: u64,
+}
+
+impl Motion {
+    fn new() -> Motion {
+        Motion {
+            panel_on: false,
+            panel_leaving: false,
+            // A little give, as a drop settling.
+            panel_grow: Spring::new(0.42, 0.74),
+            panel_drop: Spring::new(0.38, 0.7),
+            card_on: false,
+            card_leaving: false,
+            card_grow: Spring::new(0.42, 0.78),
+            card_slide: Spring::new(0.4, 0.72),
+            highlight_on: false,
+            // Quick and calm, as the selection moves in macOS lists.
+            highlight_y: Spring::new(0.24, 0.86),
+            signature: 0,
+        }
+    }
+
+    fn springs(&mut self) -> [&mut Spring; 5] {
+        [&mut self.panel_grow, &mut self.panel_drop, &mut self.card_grow, &mut self.card_slide, &mut self.highlight_y]
+    }
+
+    fn moving(&self) -> bool {
+        [&self.panel_grow, &self.panel_drop, &self.card_grow, &self.card_slide, &self.highlight_y].iter().any(|s| s.moving())
+    }
+
+    fn step(&mut self, dt: f32) {
+        for s in self.springs() {
+            s.step(dt);
+        }
+    }
+
+    fn settle(&mut self) {
+        for s in self.springs() {
+            let t = s.target;
+            s.snap(t);
+        }
+    }
+}
+
+/// The accent colour for the chosen row.
+fn highlight_color(p: &Palette) -> Color {
+    Color { A: (p.highlight.a * 255.0).round() as u8, ..p.accent }
+}
+
+/// Which results these are (titles in order), to tell a new list from a
+/// new selection in the same list.
+fn results_signature(results: &Results) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for i in 0..results.len() {
+        if let Some(hit) = results.hit(i) {
+            hit.title.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Fade `v` from `from` to `to` over `ms`, after `delay` ms.
+fn fade(c: &Compositor, v: &SpriteVisual, from: f32, to: f32, ms: f32, delay: f32) -> Result<()> {
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertKeyFrame(0.0, from)?;
+    a.InsertKeyFrame(1.0, to)?;
+    a.SetDuration(timespan(ms))?;
+    if delay > 0.0 {
+        a.SetDelayTime(timespan(delay))?;
+        a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    }
+    v.StartAnimation(&HSTRING::from("Opacity"), &a)
+}
 
 /// How tall a card must be for all it shows (logical px).
 fn card_height(c: &Card) -> f32 {
@@ -178,9 +271,14 @@ fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceContext
 /// One piece of glass: shadow, glass, tint, rim and content.
 struct Slab {
     root: ContainerVisual,
+    /// In the shadow layer under all the glass, following `root`.
     shadow_visual: SpriteVisual,
     shadow: DropShadow,
+    /// The shadow's shape for the current corner radius (stretches to any size).
+    mask_radius: f32,
     glass: SpriteVisual,
+    /// Mac glass's brush, kept so it can follow the slab as it moves.
+    lens_brush: Option<CompositionSurfaceBrush>,
     clip: CompositionRoundedRectangleGeometry,
     tint: SpriteVisual,
     rim: ShapeVisual,
@@ -193,7 +291,7 @@ struct Slab {
 }
 
 impl Slab {
-    fn new(c: &Compositor, g: &CompositionGraphicsDevice, parent: &ContainerVisual, fallback: &CompositionBrush, tint: &CompositionColorBrush, rim: &CompositionColorBrush) -> Result<Slab> {
+    fn new(c: &Compositor, g: &CompositionGraphicsDevice, parent: &ContainerVisual, shadows: &ContainerVisual, fallback: &CompositionBrush, tint: &CompositionColorBrush, rim: &CompositionColorBrush) -> Result<Slab> {
         let root = c.CreateContainerVisual()?;
         parent.Children()?.InsertAtTop(&root)?;
 
@@ -201,9 +299,12 @@ impl Slab {
         let shadow = c.CreateDropShadow()?;
         shadow.SetColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
         shadow_visual.SetShadow(&shadow)?;
-        root.Children()?.InsertAtTop(&shadow_visual)?;
+        shadows.Children()?.InsertAtTop(&shadow_visual)?;
 
         let clip = c.CreateRoundedRectangleGeometry()?;
+        // Nothing of a slab shows outside its shape (its shadow lives
+        // elsewhere), the gliding highlight included.
+        root.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
         let glass = c.CreateSpriteVisual()?;
         glass.SetBrush(fallback)?;
         glass.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
@@ -228,7 +329,9 @@ impl Slab {
             root,
             shadow_visual,
             shadow,
+            mask_radius: -1.0,
             glass,
+            lens_brush: None,
             clip,
             tint: tint_visual,
             rim: rim_visual,
@@ -245,6 +348,11 @@ impl Slab {
     /// height, at least `h`) changes.
     fn set_rect(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32, content_h: f32) -> Result<()> {
         self.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        self.shadow_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        if let Some(b) = &self.lens_brush {
+            // Mac glass is drawn for the whole window: show this slab's part.
+            b.SetOffset(Vector2 { X: -x, Y: -y })?;
+        }
         if self.size == (w, h, radius) {
             return Ok(());
         }
@@ -264,15 +372,23 @@ impl Slab {
         // A soft, deep shadow, as under macOS panels.
         self.shadow.SetBlurRadius(42.0 * scale)?;
         self.shadow.SetOffset(Vector3 { X: 0.0, Y: 14.0 * scale, Z: 0.0 })?;
-        let mask_surface = surface(g, w, h)?;
-        paint(&mask_surface, |dc| unsafe {
-            let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
-            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, radiusX: radius, radiusY: radius }, &black);
-            Ok(())
-        })?;
-        let mask = c.CreateSurfaceBrushWithSurface(&mask_surface)?;
-        mask.SetStretch(CompositionStretch::Fill)?;
-        self.shadow.SetMask(&mask)?;
+        if (self.mask_radius - radius).abs() > 0.01 {
+            // A rounded square whose corners stay put as it stretches, so a
+            // slab can change size every frame without a new mask.
+            self.mask_radius = radius;
+            let side = 2.0 * radius.ceil() + 2.0;
+            let mask_surface = surface(g, side, side)?;
+            paint(&mask_surface, |dc| unsafe {
+                let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom: side }, radiusX: radius, radiusY: radius }, &black);
+                Ok(())
+            })?;
+            let source = c.CreateSurfaceBrushWithSurface(&mask_surface)?;
+            let grid = c.CreateNineGridBrush()?;
+            grid.SetSource(&source)?;
+            grid.SetInsets(radius.ceil() + 1.0)?;
+            self.shadow.SetMask(&grid)?;
+        }
         let old = self.size;
         self.size = (w, h, radius);
         if (old.0 - w).abs() > 0.5 || self.surface_h() < content_h.max(h) - 0.5 {
@@ -290,11 +406,21 @@ impl Slab {
         self.surface.Size().map(|s| s.Height).unwrap_or(0.0)
     }
 
-    fn set_glass(&self, brush: &CompositionBrush, lens: bool) -> Result<()> {
+    fn set_glass(&mut self, brush: &CompositionBrush, lens: bool) -> Result<()> {
         self.glass.SetBrush(brush)?;
+        self.lens_brush = if lens { brush.cast().ok() } else { None };
+        if let Some(b) = &self.lens_brush {
+            let o = self.root.Offset()?;
+            b.SetOffset(Vector2 { X: -o.X, Y: -o.Y })?;
+        }
         // Mac glass carries its own tone and lit edge.
         self.tint.SetIsVisible(!lens)?;
         self.rim.SetIsVisible(!lens)
+    }
+
+    fn show(&self, on: bool) -> Result<()> {
+        self.root.SetIsVisible(on)?;
+        self.shadow_visual.SetIsVisible(on)
     }
 
     fn contains(&self, x: f32, y: f32) -> bool {
@@ -393,8 +519,19 @@ pub struct Bar {
     /// How far the text is scrolled left, px.
     scroll: f32,
     batch: Option<CompositionScopedBatch>,
-    /// The panel's height (logical px), 0 when hidden.
+    /// The panel's height (logical px) once settled, 0 when hidden.
     panel_h: f32,
+    /// The motion: what's shown now, heading for the settled layout.
+    m: Motion,
+    /// Off with Reduce Motion: everything jumps into place.
+    motion: bool,
+    /// Under the glass: Mac glass for the whole window, clear except where
+    /// pieces flow together between them.
+    liquid: SpriteVisual,
+    /// The chosen row's highlight, which glides from row to row.
+    highlight: SpriteVisual,
+    highlight_brush: CompositionColorBrush,
+    highlight_clip: CompositionRoundedRectangleGeometry,
     rows: Vec<RowSpot>,
     /// The preview card's height (logical px), 0 when hidden.
     card_h: f32,
@@ -439,15 +576,32 @@ impl Bar {
 
         let whole = compositor.CreateContainerVisual()?;
         root.Children()?.InsertAtTop(&whole)?;
+        whole.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let fallback: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
         let tint_brush = compositor.CreateColorBrushWithColor(palette.tint)?;
         let rim_brush = compositor.CreateColorBrushWithColor(palette.rim)?;
-        // The panel first, so the bar's shadow falls on it, not under it.
-        let panel = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
-        panel.root.SetIsVisible(false)?;
-        let card = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
-        card.root.SetIsVisible(false)?;
-        let field = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
+        // Bottom to top: every shadow, the liquid glass between pieces, then
+        // the card under the panel under the bar, so each pours out from
+        // beneath the one before.
+        let shadows = compositor.CreateContainerVisual()?;
+        whole.Children()?.InsertAtTop(&shadows)?;
+        let liquid = compositor.CreateSpriteVisual()?;
+        liquid.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        liquid.SetIsVisible(false)?;
+        whole.Children()?.InsertAtTop(&liquid)?;
+        let card = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
+        card.show(false)?;
+        let panel = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
+        panel.show(false)?;
+        let field = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
+
+        let highlight = compositor.CreateSpriteVisual()?;
+        let highlight_brush = compositor.CreateColorBrushWithColor(highlight_color(&palette))?;
+        highlight.SetBrush(&highlight_brush)?;
+        let highlight_clip = compositor.CreateRoundedRectangleGeometry()?;
+        highlight.SetClip(&compositor.CreateGeometricClipWithGeometry(&highlight_clip)?)?;
+        highlight.SetIsVisible(false)?;
+        panel.root.Children()?.InsertBelow(&highlight, &panel.content)?;
 
         let caret = compositor.CreateSpriteVisual()?;
         let caret_brush = compositor.CreateColorBrushWithColor(palette.accent)?;
@@ -478,6 +632,12 @@ impl Bar {
             scroll: 0.0,
             batch: None,
             panel_h: 0.0,
+            m: Motion::new(),
+            motion: true,
+            liquid,
+            highlight,
+            highlight_brush,
+            highlight_clip,
             rows: Vec::new(),
             card_h: 0.0,
             shown_card: None,
@@ -507,21 +667,24 @@ impl Bar {
     /// The results panel in window px, if shown.
     pub fn panel_rect(&self) -> Option<(f32, f32, f32, f32)> {
         let s = self.scale;
-        (self.panel_h > 0.0).then(|| (MARGIN * s, (MARGIN + BAR_H + GAP) * s, BAR_W * s, self.panel_h * s))
+        self.m.panel_on.then(|| (MARGIN * s, (MARGIN + BAR_H + GAP + self.m.panel_drop.value) * s, BAR_W * s, self.m.panel_grow.value.max(1.0) * s))
     }
 
     /// The preview card in window px, if shown.
     pub fn card_rect(&self) -> Option<(f32, f32, f32, f32)> {
         let s = self.scale;
-        (self.card_h > 0.0).then(|| ((MARGIN + BAR_W + GAP) * s, (MARGIN + BAR_H + GAP) * s, PREVIEW_W * s, self.card_h * s))
+        self.m.card_on.then(|| ((MARGIN + BAR_W + GAP + self.m.card_slide.value) * s, (MARGIN + BAR_H + GAP) * s, PREVIEW_W * s, self.m.card_grow.value.max(1.0) * s))
     }
 
     /// The window's size for a display `scale`, px: room for the bar, the
-    /// panel and card when shown, and their shadows.
+    /// panel and card where they're going and where they are now, and
+    /// their shadows.
     pub fn window_size(&self, scale: f32) -> (i32, i32) {
-        let below = self.panel_h.max(self.card_h);
-        let below = if below > 0.0 { GAP + below } else { 0.0 };
-        let right = if self.card_h > 0.0 { GAP + PREVIEW_W } else { 0.0 };
+        let panel = if self.m.panel_on { self.panel_h.max(self.m.panel_grow.value + self.m.panel_drop.value.max(0.0)) } else { 0.0 };
+        let card = if self.m.card_on { self.card_h.max(self.m.card_grow.value) } else { 0.0 };
+        let below = panel.max(card);
+        let below = if below > 0.0 { GAP + below + 6.0 } else { 0.0 };
+        let right = if self.m.card_on { GAP + PREVIEW_W } else { 0.0 };
         (((BAR_W + right + 2.0 * MARGIN) * scale).round() as i32, ((BAR_H + below + 2.0 * MARGIN) * scale).round() as i32)
     }
 
@@ -530,6 +693,7 @@ impl Bar {
         self.tint_brush.SetColor(palette.tint)?;
         self.rim_brush.SetColor(palette.rim)?;
         self.caret_brush.SetColor(palette.accent)?;
+        self.highlight_brush.SetColor(highlight_color(&palette))?;
         for slab in [&self.field, &self.panel, &self.card] {
             slab.shadow.SetOpacity(palette.shadow)?;
         }
@@ -553,33 +717,28 @@ impl Bar {
         // Icons are drawn at their exact size: new scale, new icons.
         self.bitmaps.clear();
         self.icon_pixels.clear();
-        if self.panel_h > 0.0 {
-            let ph = self.panel_h;
-            self.panel_h = 0.0;
-            self.place_panel(ph)?;
-        }
-        if self.card_h > 0.0 {
-            let ch = self.card_h;
-            self.card_h = 0.0;
-            self.shown_card = None;
-            self.place_card(ch)?;
-        }
-        Ok(())
+        self.shown_card = None;
+        self.apply()
     }
 
     /// Paint the glass with Mac glass (brushes for the bar, the panel and
     /// the card) or Windows' blur (`None`).
-    pub fn set_glass(&mut self, lens: Option<[CompositionBrush; 3]>) -> Result<()> {
+    /// (The fourth brush is for the liquid between pieces.)
+    pub fn set_glass(&mut self, lens: Option<[CompositionBrush; 4]>) -> Result<()> {
         match &lens {
-            Some([bar, panel, card]) => {
+            Some([bar, panel, card, liquid]) => {
                 self.field.set_glass(bar, true)?;
                 self.panel.set_glass(panel, true)?;
                 self.card.set_glass(card, true)?;
+                self.liquid.SetBrush(liquid)?;
+                self.liquid.SetIsVisible(true)?;
             }
             None => {
-                self.field.set_glass(&self.fallback, false)?;
-                self.panel.set_glass(&self.fallback, false)?;
-                self.card.set_glass(&self.fallback, false)?;
+                let fallback = self.fallback.clone();
+                self.field.set_glass(&fallback, false)?;
+                self.panel.set_glass(&fallback, false)?;
+                self.card.set_glass(&fallback, false)?;
+                self.liquid.SetIsVisible(false)?;
             }
         }
         self.using_lens = lens.is_some();
@@ -740,30 +899,35 @@ impl Bar {
         }
         let was = self.panel_h;
         self.panel_h = h;
-        if h <= 0.0 {
-            self.panel.root.SetIsVisible(false)?;
-            return Ok(true);
+        let m = &mut self.m;
+        if h > 0.0 {
+            if !m.panel_on || m.panel_leaving {
+                if !m.panel_on {
+                    // Pour out of the bar: start tucked under it, as tall as
+                    // the bar, and flow down to size.
+                    m.panel_grow.launch(BAR_H, h);
+                    m.panel_drop.launch(-(BAR_H + GAP) + 6.0, 0.0);
+                    m.highlight_on = false;
+                }
+                m.panel_on = true;
+                m.panel_leaving = false;
+                self.panel.show(true)?;
+                fade(&self.compositor, &self.panel.content, 0.0, 1.0, 170.0, 60.0)?;
+            }
+            m.panel_grow.target = h;
+            m.panel_drop.target = 0.0;
+        } else if m.panel_on && was > 0.0 {
+            // Back into the bar it came from.
+            m.panel_leaving = true;
+            m.highlight_on = false;
+            m.panel_grow.target = BAR_H;
+            m.panel_drop.target = -(BAR_H + GAP) + 6.0;
+            fade(&self.compositor, &self.panel.content, 1.0, 0.0, 90.0, 0.0)?;
         }
-        let s = self.scale;
-        let (x, y, w, ph) = self.panel_rect().unwrap();
-        // The content surface is made at the tallest a panel gets, once.
-        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H) * s;
-        self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, ph, PANEL_RADIUS * s, s, tallest)?;
-        self.panel.root.SetIsVisible(true)?;
-        if was <= 0.0 {
-            // Fade in, settling down from just under the bar.
-            let ease: CompositionEasingFunction = self.compositor.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })?.cast()?;
-            let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
-            fade.InsertKeyFrame(0.0, 0.0)?;
-            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
-            fade.SetDuration(timespan(160.0))?;
-            self.panel.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
-            let slide = self.compositor.CreateVector3KeyFrameAnimation()?;
-            slide.InsertKeyFrame(0.0, Vector3 { X: x, Y: y - 6.0 * s, Z: 0.0 })?;
-            slide.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &ease)?;
-            slide.SetDuration(timespan(220.0))?;
-            self.panel.root.StartAnimation(&HSTRING::from("Offset"), &slide)?;
+        if !self.motion {
+            self.m.settle();
         }
+        self.apply()?;
         Ok(true)
     }
 
@@ -774,31 +938,101 @@ impl Bar {
         }
         let was = self.card_h;
         self.card_h = h;
-        if h <= 0.0 {
-            self.card.root.SetIsVisible(false)?;
+        let m = &mut self.m;
+        if h > 0.0 {
+            if !m.card_on || m.card_leaving {
+                if !m.card_on {
+                    // Flow out from under the panel's side.
+                    m.card_slide.launch(-PREVIEW_W * 0.42, 0.0);
+                    m.card_grow.launch((self.panel_h * 0.7).max(BAR_H), h);
+                }
+                m.card_on = true;
+                m.card_leaving = false;
+                self.card.show(true)?;
+                fade(&self.compositor, &self.card.content, 0.0, 1.0, 160.0, 70.0)?;
+            }
+            m.card_grow.target = h;
+            m.card_slide.target = 0.0;
+        } else if m.card_on && was > 0.0 {
+            m.card_leaving = true;
+            m.card_slide.target = -PREVIEW_W * 0.42;
+            m.card_grow.target = (self.panel_h * 0.7).max(BAR_H);
             self.shown_card = None;
-            return Ok(true);
+            fade(&self.compositor, &self.card.content, 1.0, 0.0, 80.0, 0.0)?;
         }
-        let s = self.scale;
-        let (x, y, w, ch) = self.card_rect().unwrap();
-        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H).max(CARD_MIN_H) * s;
-        self.card.set_rect(&self.compositor, &self.graphics, x, y, w, ch, PANEL_RADIUS * s, s, tallest)?;
-        self.card.root.SetIsVisible(true)?;
-        if was <= 0.0 {
-            // Fade in, sliding out from beside the results.
-            let ease: CompositionEasingFunction = self.compositor.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })?.cast()?;
-            let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
-            fade.InsertKeyFrame(0.0, 0.0)?;
-            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
-            fade.SetDuration(timespan(180.0))?;
-            self.card.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
-            let slide = self.compositor.CreateVector3KeyFrameAnimation()?;
-            slide.InsertKeyFrame(0.0, Vector3 { X: x - 10.0 * s, Y: y, Z: 0.0 })?;
-            slide.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &ease)?;
-            slide.SetDuration(timespan(240.0))?;
-            self.card.root.StartAnimation(&HSTRING::from("Offset"), &slide)?;
+        if !self.motion {
+            self.m.settle();
         }
+        self.apply()?;
         Ok(true)
+    }
+
+    /// Whether anything is still on its way.
+    pub fn moving(&self) -> bool {
+        self.m.moving()
+    }
+
+    /// Move everything on by `dt` seconds. True while still moving.
+    pub fn step(&mut self, dt: f32) -> Result<bool> {
+        self.m.step(dt);
+        if self.m.panel_leaving && !self.m.panel_grow.moving() && !self.m.panel_drop.moving() {
+            self.m.panel_on = false;
+            self.m.panel_leaving = false;
+            self.panel.show(false)?;
+        }
+        if self.m.card_leaving && !self.m.card_slide.moving() && !self.m.card_grow.moving() {
+            self.m.card_on = false;
+            self.m.card_leaving = false;
+            self.card.show(false)?;
+        }
+        self.apply()?;
+        Ok(self.m.moving())
+    }
+
+    /// Everything where it's going, at once (Reduce Motion).
+    pub fn set_motion(&mut self, motion: bool) {
+        self.motion = motion;
+    }
+
+    /// Closed: next time, pieces pour out again.
+    pub fn reset_motion(&mut self) -> Result<()> {
+        self.panel_h = 0.0;
+        self.card_h = 0.0;
+        self.shown_card = None;
+        self.m = Motion::new();
+        self.panel.show(false)?;
+        self.card.show(false)?;
+        self.highlight.SetIsVisible(false)
+    }
+
+    /// Put the slabs and the highlight where the motion has them now.
+    fn apply(&mut self) -> Result<()> {
+        let s = self.scale;
+        if s <= 0.0 {
+            return Ok(());
+        }
+        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H).max(CARD_MIN_H) * s;
+        if let Some((x, y, w, h)) = self.panel_rect() {
+            self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, tallest)?;
+        }
+        if let Some((x, y, w, h)) = self.card_rect() {
+            self.card.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, tallest)?;
+        }
+        // The highlight stretches a little as it moves, like a drop.
+        let m = &self.m;
+        if m.highlight_on && m.panel_on {
+            let stretch = (m.highlight_y.velocity.abs() * 0.012).min(8.0 * s);
+            let h = ROW_H * s + stretch;
+            let w = (BAR_W - 2.0 * ROW_INSET) * s;
+            self.highlight.SetOffset(Vector3 { X: ROW_INSET * s, Y: m.highlight_y.value - stretch / 2.0, Z: 0.0 })?;
+            self.highlight.SetSize(Vector2 { X: w, Y: h })?;
+            self.highlight_clip.SetSize(Vector2 { X: w, Y: h })?;
+            self.highlight_clip.SetCornerRadius(Vector2 { X: ROW_RADIUS * s, Y: ROW_RADIUS * s })?;
+            self.highlight.SetIsVisible(true)?;
+        } else {
+            self.highlight.SetIsVisible(false)?;
+        }
+        Ok(())
     }
 
     /// An icon or picture arrived from the worker.
@@ -866,6 +1100,22 @@ impl Bar {
             }
         }
         let rows = self.rows.clone();
+        // The highlight glides to the chosen row; with new results it's
+        // simply there.
+        let signature = results_signature(results);
+        if let Some(row) = rows.get(selected) {
+            let m = &mut self.m;
+            if !m.highlight_on || m.signature != signature || !self.motion {
+                m.highlight_y.snap(row.top);
+            } else {
+                m.highlight_y.target = row.top;
+            }
+            m.highlight_on = true;
+        } else {
+            self.m.highlight_on = false;
+        }
+        self.m.signature = signature;
+        self.apply()?;
         let icon_px = (ICON * s).round();
         let icon_size = icon_px as u32;
 
@@ -880,7 +1130,6 @@ impl Bar {
             unsafe {
                 let label = dc.CreateSolidColorBrush(&p.label, None)?;
                 let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
-                let highlight = dc.CreateSolidColorBrush(&p.highlight, None)?;
                 let white_b = dc.CreateSolidColorBrush(&white, None)?;
                 let white_soft_b = dc.CreateSolidColorBrush(&white_soft, None)?;
                 let placeholder = dc.CreateSolidColorBrush(&p.placeholder, None)?;
@@ -893,10 +1142,6 @@ impl Bar {
                 for (i, row) in rows.iter().enumerate() {
                     let Some(hit) = results.hit(i) else { continue };
                     let chosen = i == selected;
-                    if chosen {
-                        let rect = D2D_RECT_F { left: ROW_INSET * s, top: row.top, right: w - ROW_INSET * s, bottom: row.bottom };
-                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: ROW_RADIUS * s, radiusY: ROW_RADIUS * s }, &highlight);
-                    }
                     let iy = (row.top + (ROW_H * s - icon_px) / 2.0).round();
                     let ix = (ROW_ICON_X * s).round();
                     let dest = D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };

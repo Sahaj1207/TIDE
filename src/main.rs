@@ -18,6 +18,7 @@
 //!   --bench N            open and close N times, then log the timings
 //!   --light              light appearance for the stage
 //!   --query TEXT         start with TEXT typed
+//!   --slow               motion at an eighth of the speed
 
 #![windows_subsystem = "windows"]
 
@@ -31,6 +32,7 @@ mod log;
 mod preview;
 mod rank;
 mod search;
+mod spring;
 mod stage;
 mod text;
 
@@ -69,6 +71,8 @@ const WM_ICON: u32 = WM_APP + 10;
 const WM_FILES: u32 = WM_APP + 11;
 /// A file's facts for the preview card arrived (`Box<preview::Preview>`).
 const WM_PREVIEW: u32 = WM_APP + 12;
+/// The display is about to show a new frame: move the glass on.
+const WM_FRAME: u32 = WM_APP + 13;
 /// Clipboard formats for copying a file itself.
 const CF_HDROP: u32 = 15;
 /// The preview card's picture, logical px.
@@ -155,6 +159,10 @@ struct App {
     facts: Option<preview::Preview>,
     /// The actions menu (Ctrl+K): what it offers and which is chosen.
     menu: Option<(Vec<actions::Action>, usize)>,
+    /// Frames, one per screen refresh, while the glass is moving.
+    pump: Pump,
+    last_frame: Instant,
+    frames: u32,
     /// The pointer's last position on screen, so a list appearing or
     /// changing under a still pointer doesn't move the selection.
     mouse_at: POINT,
@@ -361,6 +369,39 @@ impl App {
         if resized {
             self.fit_window();
         }
+        self.start_motion();
+    }
+
+    /// Something started moving: frames until it settles.
+    fn start_motion(&mut self) {
+        if self.bar.moving() && self.state != State::Hidden && !self.pump.running() {
+            self.last_frame = Instant::now();
+            self.frames = 0;
+            self.pump.run(true);
+        }
+    }
+
+    /// One display frame while the glass moves.
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let mut dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        // --slow: an eighth of the speed, to watch (and screenshot) motion.
+        static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SLOW.get_or_init(|| std::env::args().any(|a| a == "--slow")) {
+            dt /= 8.0;
+        }
+        self.last_frame = now;
+        let moving = self.bar.step(dt).unwrap_or(false);
+        if self.bar.using_lens || self.stage.is_some() {
+            self.render_glass();
+        }
+        self.frames += 1;
+        if !moving || self.state == State::Hidden {
+            info!("motion: settled after {} frames", self.frames);
+            self.pump.run(false);
+            // Settled: the window shrinks to what's left.
+            self.fit_window();
+        }
     }
 
     /// What the actions are about: the chosen result.
@@ -519,6 +560,12 @@ impl App {
     /// Size the window to the bar and panel, keeping its top-left.
     fn fit_window(&mut self) {
         let (w, h) = self.bar.window_size(self.scale);
+        if (w, h) == (self.window.right - self.window.left, self.window.bottom - self.window.top) {
+            if self.bar.using_lens || self.stage.is_some() {
+                self.render_glass();
+            }
+            return;
+        }
         self.window.right = self.window.left + w;
         self.window.bottom = self.window.top + h;
         if self.state != State::Hidden {
@@ -621,8 +668,8 @@ impl App {
         let (px, py) = (bar::MARGIN * s, (bar::MARGIN + bar::BAR_H + 8.0) * s);
         let c = self.bar.compositor();
         let cx = (bar::MARGIN + bar::BAR_W + 8.0) * s;
-        if let (Ok(a), Ok(b), Ok(d)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py), lens.brush_at(c, cx, py)) {
-            let _ = self.bar.set_glass(Some([a, b, d]));
+        if let (Ok(a), Ok(b), Ok(d), Ok(e)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py), lens.brush_at(c, cx, py), lens.brush_at(c, 0.0, 0.0)) {
+            let _ = self.bar.set_glass(Some([a, b, d, e]));
         }
     }
 
@@ -630,6 +677,9 @@ impl App {
         let shapes = self.lens_shapes();
         let (window, scale, tone) = (self.window, self.scale, self.tone());
         let Some(lens) = self.lens.as_mut() else { return };
+        // The most the window grows to: the bar, the tallest panel, the card.
+        let most = |v: f32| (v * scale).ceil() as i32;
+        lens.set_cover(most(bar::BAR_W + 8.0 + bar::PREVIEW_W + 2.0 * bar::MARGIN), most(bar::BAR_H + 8.0 + 600.0 + 2.0 * bar::MARGIN));
         lens.render(window, &shapes, 0.0, scale, tone);
         if lens.ready() && !self.bar.using_lens {
             self.use_lens_brushes();
@@ -697,6 +747,7 @@ impl App {
         self.opening = Opening::default();
         let (_, motion) = ui_settings();
         self.motion = motion;
+        self.bar.set_motion(motion);
         marks.mark("settings");
         if self.stage.is_none() {
             if let Some(lens) = self.lens.as_mut() {
@@ -749,6 +800,8 @@ impl App {
             return false;
         }
         self.state = State::Hidden;
+        self.pump.run(false);
+        let _ = self.bar.reset_motion();
         if self.stage.is_none() && self.lens.is_some() {
             unsafe {
                 SetTimer(self.hwnd, COOL_TIMER, KEEP_WARM_MS, None);
@@ -957,6 +1010,60 @@ fn menu_results(list: &[actions::Action]) -> search::Results {
         .map(|(i, a)| search::Hit { title: a.title.to_string(), detail: a.keys.to_string(), icon: None, action: search::Action::Menu(i) })
         .collect();
     search::Results { sections: vec![search::Section { title: "Actions".into(), hits }] }
+}
+
+/// Posts WM_FRAME once per screen refresh while running, so motion keeps
+/// the display's own beat (DwmFlush waits for the next composition).
+struct Pump {
+    on: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    /// A frame is posted and not yet handled: don't pile them up.
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Pump {
+    fn start(hwnd: HWND) -> Pump {
+        use std::sync::atomic::Ordering;
+        let on = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (o, p, h) = (on.clone(), pending.clone(), hwnd.0);
+        std::thread::spawn(move || loop {
+            {
+                let (lock, wake) = &*o;
+                let Ok(mut running) = lock.lock() else { return };
+                while !*running {
+                    running = match wake.wait(running) {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    };
+                }
+            }
+            if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !p.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    PostMessageW(HWND(h), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+        Pump { on, pending }
+    }
+
+    fn run(&self, on: bool) {
+        let (lock, wake) = &*self.on;
+        if let Ok(mut running) = lock.lock() {
+            *running = on;
+            wake.notify_one();
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.on.0.lock().map(|r| *r).unwrap_or(false)
+    }
+
+    fn handled(&self) {
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// An owned subject for the actions (see actions::Subject).
@@ -1342,6 +1449,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             LRESULT(0)
         }
+        WM_FRAME => {
+            with_app(|app| {
+                app.pump.handled();
+                if app.pump.running() {
+                    app.frame();
+                }
+            });
+            LRESULT(0)
+        }
         WM_PREVIEW => {
             let facts = *Box::from_raw(lparam.0 as *mut preview::Preview);
             with_app(|app| app.facts_read(facts));
@@ -1611,6 +1727,9 @@ fn main() -> windows::core::Result<()> {
             preview: preview::Loader::start(hwnd, WM_PREVIEW),
             facts: None,
             menu: None,
+            pump: Pump::start(hwnd),
+            last_frame: Instant::now(),
+            frames: 0,
             mouse_at: cursor(),
             pressed_row: None,
         };

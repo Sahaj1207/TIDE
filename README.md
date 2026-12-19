@@ -27,6 +27,14 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   the chosen one. Files show a thumbnail or a text file's first lines,
   their kind, size, dates and folder; apps their size, folder and when
   they were last opened; sums the answer, big. It stays on until turned off.
+- Liquid motion, as Apple's Liquid Glass moves: the results pour out of
+  the bar and flow back into it, the preview card flows out from under the
+  results, and pieces closer than 7 px melt into one drop with a neck that
+  thins and snaps as they part (a smooth union in the glass shader). Sizes
+  settle on real springs, frame by frame at the display's own refresh, and
+  the chosen row's highlight glides between rows, stretching a little as
+  it goes. With Reduce Motion (Windows' animation effects off) everything
+  simply appears in place. Nothing runs once it has settled.
 - Actions (Ctrl+K): what can be done with the chosen result, each with
   its shortcut: Open, Run as Administrator (Ctrl+Shift+Enter), Show in
   Explorer (Ctrl+Enter), Open With, Copy the file (Ctrl+C), Copy Path
@@ -57,7 +65,7 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
 Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 (stand-in desktop, so the glass shows in screenshots), `--bench N`,
-`--files` (file results on the stage too), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`. The log is at
+`--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`. The log is at
 `%LOCALAPPDATA%\TIDE\tide.log`.
 
 ## Layout
@@ -69,6 +77,7 @@ Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 - `src/files.rs`: files and folders from the Windows Search index
 - `src/preview.rs`: Quick Look's facts about a file, read off the window's thread
 - `src/actions.rs`: what Ctrl+K offers for each kind of result
+- `src/spring.rs`: springs described as Apple describes them (response, damping)
 - `src/rank.rs`: how well a name matches (unit-tested)
 - `src/search.rs`: grouped results (unit-tested)
 - `src/calc.rs`: the calculator answer (unit-tested)

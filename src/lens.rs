@@ -105,8 +105,13 @@ struct Constants {
     scale: f32,
     tint: f32,
     edge_light: f32,
-    _pad: [f32; 2],
+    merge: f32,
+    _pad: f32,
 }
+
+/// How far apart (logical px) two pieces still flow together. Pieces
+/// resting 8 px apart stay apart; closer, a liquid neck joins them.
+const MERGE: f32 = 14.0;
 
 /// What the glass is made of right now: how light (0 dark, 1 light) and the
 /// Glass tint setting (0.1 clear to 0.9 dense).
@@ -245,6 +250,9 @@ pub struct Lens {
     message: u32,
     /// Whether the texture holds anything yet.
     primed: bool,
+    /// The most the window grows to (px): the screen under all of it is
+    /// kept, so moving glass never runs past what was copied.
+    cover: (i32, i32),
 }
 
 impl Lens {
@@ -309,6 +317,7 @@ impl Lens {
                 notify,
                 message,
                 primed: false,
+                cover: (0, 0),
             })
         }
     }
@@ -322,6 +331,11 @@ impl Lens {
         b.SetVerticalAlignmentRatio(0.0)?;
         b.SetOffset(Vector2 { X: -x, Y: -y })?;
         b.cast()
+    }
+
+    /// The window's largest size (px), for what to copy of the screen.
+    pub fn set_cover(&mut self, width: i32, height: i32) {
+        self.cover = (width, height);
     }
 
     /// Running and drawn at least once, so the brush shows the glass.
@@ -460,6 +474,7 @@ impl Lens {
     /// lens's reach) into the texture the shader reads.
     fn copy(&mut self, window: RECT, reach: i32) {
         let device = self.device.clone();
+        let cover = self.cover;
         let Some(capture) = self.capture.as_mut() else { return };
         if capture.pool.is_none() {
             // A still picture: already in the texture.
@@ -477,6 +492,7 @@ impl Lens {
             }
             let (w, h) = (capture.size.0 as i32, capture.size.1 as i32);
             let (x, y) = capture.origin;
+            let window = RECT { right: window.right.max(window.left + cover.0), bottom: window.bottom.max(window.top + cover.1), ..window };
             let region = D3D11_BOX {
                 left: (window.left - x - reach).clamp(0, w) as u32,
                 top: (window.top - y - reach).clamp(0, h) as u32,
@@ -543,6 +559,7 @@ impl Lens {
             scale,
             tint: tone.tint.clamp(0.1, 0.9),
             edge_light: EDGE_LIGHT,
+            merge: MERGE * scale,
             ..Default::default()
         };
         for (i, s) in shapes.iter().take(3).enumerate() {
