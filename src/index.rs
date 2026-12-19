@@ -61,6 +61,8 @@ pub enum Icon {
     App(String),
     /// A file (the default browser's program).
     File(String),
+    /// A shell item by its parsing name, by its icon only (the Recycle Bin).
+    Item(String),
 }
 
 pub const SETTINGS_APP: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
@@ -92,6 +94,14 @@ impl Worker {
         let w = Worker { jobs: tx };
         w.reindex();
         w
+    }
+
+    /// A worker that only loads icons (the Dock's).
+    pub fn icons_only(hwnd: HWND, icon_msg: u32) -> Worker {
+        let (tx, rx) = channel();
+        let h = hwnd.0;
+        std::thread::spawn(move || work(HWND(h), 0, icon_msg, rx));
+        Worker { jobs: tx }
     }
 
     pub fn reindex(&self) {
@@ -140,7 +150,7 @@ fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Receiver<Job>) {
     }
 }
 
-fn take_string(p: PWSTR) -> String {
+pub fn take_string(p: PWSTR) -> String {
     unsafe {
         let s = p.to_string().unwrap_or_default();
         CoTaskMemFree(Some(p.0 as *const _));
@@ -309,7 +319,7 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
     unsafe {
         let path = match icon {
             Icon::App(id) => format!("shell:AppsFolder\\{id}"),
-            Icon::File(p) => p.clone(),
+            Icon::File(p) | Icon::Item(p) => p.clone(),
         };
         let item: IShellItem = match SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) {
             Ok(i) => i,
@@ -322,7 +332,7 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
         // Apps by their icon; files by a thumbnail where there is one
         // (pictures, PDFs), as Spotlight shows them, else their type's icon.
         let tries: &[SIIGBF] = match icon {
-            Icon::App(_) => &[SIIGBF_ICONONLY],
+            Icon::App(_) | Icon::Item(_) => &[SIIGBF_ICONONLY],
             Icon::File(_) => &[SIIGBF(0), SIIGBF_ICONONLY],
         };
         tries.iter().find_map(|&flags| image(&factory, size, flags))
@@ -407,7 +417,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn usage_path() -> std::path::PathBuf {
+pub fn usage_path() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("TIDE").join("usage.tsv")
 }

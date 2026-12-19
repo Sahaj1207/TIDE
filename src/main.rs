@@ -13,18 +13,25 @@
 //!   tide --key NAME      press a key in the bar: esc, enter, left, right,
 //!                        up, down, home, end, back, del, selectall,
 //!                        wordleft, undo, quicklook, actions, reveal
+//!   tide --dock-hover N  put a pretend pointer over the Dock's tile N (2.5:
+//!                        between the third and fourth); --dock-leave takes
+//!                        it away; --dock-bounce N, --dock-attention N and
+//!                        --dock-press N (-1 lets go) show those, for tests
 //! Starting options:
 //!   --stage              draw over a stand-in desktop (glass visible in screenshots)
 //!   --bench N            open and close N times, then log the timings
 //!   --light              light appearance for the stage
 //!   --query TEXT         start with TEXT typed
 //!   --slow               motion at an eighth of the speed
+//!   --no-dock            without the Dock
 
 #![windows_subsystem = "windows"]
 
 mod actions;
 mod bar;
 mod calc;
+mod dock;
+mod dockwin;
 mod files;
 mod index;
 mod lens;
@@ -34,6 +41,7 @@ mod rank;
 mod search;
 mod spring;
 mod stage;
+mod tasks;
 mod text;
 
 use std::cell::RefCell;
@@ -1026,7 +1034,7 @@ struct Pump {
 }
 
 impl Pump {
-    fn start(hwnd: HWND) -> Pump {
+    fn start(hwnd: HWND, msg: u32) -> Pump {
         use std::sync::atomic::Ordering;
         let on = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1047,7 +1055,7 @@ impl Pump {
             }
             if !p.swap(true, Ordering::AcqRel) {
                 unsafe {
-                    PostMessageW(HWND(h), WM_FRAME, WPARAM(0), LPARAM(0));
+                    PostMessageW(HWND(h), msg, WPARAM(0), LPARAM(0));
                 }
             }
         });
@@ -1288,6 +1296,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
+            dockwin::quit();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1324,6 +1333,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_ACCESS => {
             with_app(|app| {
+                if lens::available() && app.stage.is_none() {
+                    dockwin::glass_allowed(&app.device);
+                }
                 if lens::available() && app.stage.is_none() && app.lens.is_none() {
                     if lens::exclude_from_capture(&[app.hwnd], true) {
                         match lens::Lens::new(app.bar.compositor(), app.hwnd, WM_LENS, Some(app.device.clone())) {
@@ -1445,6 +1457,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let items = *Box::from_raw(lparam.0 as *mut Vec<index::Item>);
             with_app(|app| {
                 app.items = items;
+                dockwin::index_ready(&app.items);
                 app.indexed_at = Some(Instant::now());
                 app.searched = None;
                 if app.state == State::Shown {
@@ -1502,6 +1515,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             with_app(|app| {
                 if app.stage.is_none() {
                     let _ = app.bar.set_palette(palette(None));
+                    dockwin::set_palette(palette(None));
                     if app.state == State::Shown {
                         app.redraw();
                     }
@@ -1589,6 +1603,23 @@ fn report(app: &mut App) {
     );
 }
 
+/// `--dock-...` test commands: (what, number).
+fn dock_test(args: &[String]) -> Option<(usize, f32)> {
+    let num = |i: usize| args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    for (i, a) in args.iter().enumerate() {
+        let what = match a.as_str() {
+            "--dock-hover" => 1,
+            "--dock-leave" => 2,
+            "--dock-bounce" => 3,
+            "--dock-press" => 4,
+            "--dock-attention" => 5,
+            _ => continue,
+        };
+        return Some((what, num(i)));
+    }
+    None
+}
+
 /// Commands for a copy that's already running. True if one was sent.
 fn send_to_running(args: &[String]) -> bool {
     unsafe {
@@ -1607,6 +1638,11 @@ fn send_to_running(args: &[String]) -> bool {
         } else if let Some(text) = arg("--type") {
             for unit in text.encode_utf16() {
                 PostMessageW(hwnd, WM_CHAR, WPARAM(unit as usize), LPARAM(0));
+            }
+        } else if let Some((what, n)) = dock_test(args) {
+            let dock = FindWindowW(dockwin::CLASS, None);
+            if dock.0 != 0 {
+                PostMessageW(dock, dockwin::WM_DOCK_TEST, WPARAM(what), LPARAM((n * 100.0).round() as isize));
             }
         } else if let Some(name) = arg("--key") {
             let (vk, mods) = match name.as_str() {
@@ -1676,7 +1712,7 @@ fn main() -> windows::core::Result<()> {
         let mut bar = bar::Bar::new(hwnd, palette(stage_mode.then_some(light)), &device)?;
         info!("memory with bar {:.1} MB", memory_mb());
         let mut lens_renderer = None;
-        let mut stage = None;
+        let mut stage: Option<stage::Stage> = None;
         let (mut window, mut scale) = (RECT::default(), 1.0);
         if stage_mode {
             // Lay the stand-in desktop out around where the bar opens.
@@ -1697,6 +1733,15 @@ fn main() -> windows::core::Result<()> {
             bar.layout(scale)?;
         }
 
+        let dock_palette = palette(stage_mode.then_some(light));
+        let dock_stage = stage.as_ref().map(|st| dockwin::StageView {
+            area: RECT { left: st.origin.0, top: st.origin.1, right: st.origin.0 + st.width as i32, bottom: st.origin.1 + st.height as i32 },
+            pixels: st.pixels.clone(),
+            width: st.width,
+            height: st.height,
+            scale,
+        });
+        let dock_device = device.clone();
         let app = App {
             hwnd,
             bar,
@@ -1732,7 +1777,7 @@ fn main() -> windows::core::Result<()> {
             preview: preview::Loader::start(hwnd, WM_PREVIEW),
             facts: None,
             menu: None,
-            pump: Pump::start(hwnd),
+            pump: Pump::start(hwnd, WM_FRAME),
             last_frame: Instant::now(),
             frames: 0,
             frame_work: 0.0,
@@ -1740,6 +1785,13 @@ fn main() -> windows::core::Result<()> {
             pressed_row: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        if bench.is_none() && !args.iter().any(|a| a == "--no-dock") {
+            let t = Instant::now();
+            match dockwin::start(&dock_device, dock_palette, dock_stage) {
+                Ok(()) => info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb()),
+                Err(e) => elog!("dock failed to start: {}", e.message()),
+            }
+        }
         // `--query TEXT`: start with a search typed (for timing opens with results).
         if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
             with_app(|app| app.field.insert(q));

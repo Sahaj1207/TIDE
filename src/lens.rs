@@ -253,6 +253,51 @@ pub struct Lens {
     /// The most the window grows to (px): the screen under all of it is
     /// kept, so moving glass never runs past what was copied.
     cover: (i32, i32),
+    /// Only screen changes inside this (desktop px) count; None: all do.
+    watch: Option<RECT>,
+    /// The glass's own window (desktop px): its redraws aren't changes.
+    own: Option<RECT>,
+}
+
+/// Whether any part of the screen that changed in `frame` (Windows 11
+/// 24H2 says which) falls inside `area`, in the frame's own pixels. None
+/// where Windows can't say.
+/// Changes wholly inside `own` are the glass's own window being redrawn
+/// (Windows reports them though the window is left out of the capture).
+fn changed_inside(frame: &Direct3D11CaptureFrame, area: RECT, own: Option<RECT>) -> Option<bool> {
+    use windows::core::{IUnknown, Interface, GUID, HRESULT};
+    use windows::Foundation::Collections::IVectorView;
+    use windows::Graphics::RectInt32;
+    // IDirect3D11CaptureFrame2 (windows.graphics.capture.h): its first
+    // method, after IUnknown's three and IInspectable's three, is
+    // get_DirtyRegions.
+    const FRAME2: GUID = GUID::from_u128(0x37869cfa_2b48_5ebf_9afb_dffd805defdb);
+    unsafe {
+        let unknown: IUnknown = frame.cast().ok()?;
+        let mut raw = std::ptr::null();
+        unknown.query(&FRAME2, &mut raw).ok().ok()?;
+        let frame2 = IUnknown::from_raw(raw as *mut _);
+        let vtable = *(raw as *const *const usize);
+        let get: unsafe extern "system" fn(*const std::ffi::c_void, *mut *mut std::ffi::c_void) -> HRESULT = std::mem::transmute(*vtable.add(6));
+        let mut list = std::ptr::null_mut();
+        get(raw, &mut list).ok().ok()?;
+        drop(frame2);
+        if list.is_null() {
+            return None;
+        }
+        let regions = IVectorView::<RectInt32>::from_raw(list);
+        let n = regions.Size().ok()?;
+        for i in 0..n {
+            let r = regions.GetAt(i).ok()?;
+            if r.X < area.right && r.X + r.Width > area.left && r.Y < area.bottom && r.Y + r.Height > area.top {
+                let mine = own.is_some_and(|o| r.X >= o.left && r.Y >= o.top && r.X + r.Width <= o.right && r.Y + r.Height <= o.bottom);
+                if !mine {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
 }
 
 impl Lens {
@@ -318,6 +363,8 @@ impl Lens {
                 message,
                 primed: false,
                 cover: (0, 0),
+                watch: None,
+                own: None,
             })
         }
     }
@@ -336,6 +383,17 @@ impl Lens {
     /// The window's largest size (px), for what to copy of the screen.
     pub fn set_cover(&mut self, width: i32, height: i32) {
         self.cover = (width, height);
+    }
+
+    /// Redraw only for screen changes inside `area` (desktop px): for
+    /// glass that sits still, like the Dock.
+    pub fn watch(&mut self, area: Option<RECT>) {
+        self.watch = area;
+    }
+
+    /// Where the glass's own window draws (desktop px).
+    pub fn own(&mut self, area: Option<RECT>) {
+        self.own = area;
     }
 
     /// Running and drawn at least once, so the brush shows the glass.
@@ -458,12 +516,25 @@ impl Lens {
         let Some(capture) = self.capture.as_mut() else { return false };
         let Some(pool) = capture.pool.as_ref() else { return false };
         let mut latest = None;
+        // Anything changed behind the glass (or no way to tell)?
+        let (x, y) = capture.origin;
+        let local = |w: RECT| RECT { left: w.left - x, top: w.top - y, right: w.right - x, bottom: w.bottom - y };
+        let area = self.watch.map(local);
+        let own = self.own.map(local);
+        let mut changed = area.is_none() || !self.primed;
         while let Ok(frame) = pool.TryGetNextFrame() {
+            if !changed {
+                changed = area.and_then(|a| changed_inside(&frame, a, own)).unwrap_or(true);
+            }
             if let Some(old) = latest.replace(frame) {
                 let _ = old.Close();
             }
         }
         let Some(frame) = latest else { return false };
+        if !changed {
+            let _ = frame.Close();
+            return false;
+        }
         if let Some(old) = capture.held.replace(frame) {
             let _ = old.Close();
         }

@@ -4,7 +4,7 @@ A Mac-style launcher for Windows, in the spirit of macOS 26's Spotlight. A
 sibling of [FLOAT](https://github.com/Sahaj1207/FLOAT): native Rust, no web
 view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
-## Status: phase 2 (search)
+## Status: phase 3 (Search and the Dock)
 
 - Alt+Space opens a capsule of Mac glass with a search field (Win+Alt+Space
   when another app holds Alt+Space). Esc clears, Esc again closes; clicking
@@ -44,6 +44,28 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   Shift to select, double-click a word, Ctrl+Z/Ctrl+Shift+Z in typing runs,
   cut/copy/paste, emoji kept whole, input methods placed at the caret.
 
+### The Dock
+
+- A floating shelf of Mac glass along the bottom of the screen, with
+  48 px icons, as macOS 26 draws it. It takes its own room, so maximized
+  windows stop above it (Windows' taskbar stays; set it to hide itself
+  for the full Mac look).
+- First run keeps File Explorer, then the apps pinned to the taskbar, in
+  the taskbar's order, then Settings. Open apps that aren't kept join
+  after them; a divider and the Recycle Bin close the row. Kept apps are
+  saved in `%LOCALAPPDATA%\TIDE\dock.tsv`.
+- Magnification: icons under the pointer grow up to 1.6x, falling off
+  smoothly over the next two or three, and the glass widens on both sides
+  so the icon under the pointer stays under it. The name shows above it.
+- A dot under each open app. Clicking an open app brings its windows
+  forward (or back from minimized); clicking one that isn't open starts it
+  with the Mac's launch bounce until its window appears. Apps that ask for
+  attention (a flashing taskbar button) bounce three times higher.
+- Pressing darkens the icon; icons slide in and out of the row as apps
+  open and close. Hidden while a game or video is full screen. The glass
+  redraws only when the screen behind it changes, so it costs nothing
+  while still.
+
 ## Measured (this laptop, 125% scale)
 
 | | |
@@ -57,6 +79,8 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 | Finding files | ~40 ms by name, then ~30 ms more by contents, off the window's thread |
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
 | Memory | ~60-68 MB while the capture is warm (3 min after closing); 27 MB of it is the graphics driver |
+| Dock, start | ~60 ms, open apps found in ~9 ms |
+| Dock, CPU while still | under 1% of one core with other windows animating elsewhere |
 
 ## Build and run
 
@@ -65,7 +89,10 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
 Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 (stand-in desktop, so the glass shows in screenshots), `--bench N`,
-`--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`. The log is at
+`--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`.
+The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
+`--dock-press N` (`-1` lets go), `--dock-bounce N`, `--dock-attention N`,
+`--no-dock` (Search alone). The log is at
 `%LOCALAPPDATA%\TIDE\tide.log`.
 
 ## Layout
@@ -82,4 +109,7 @@ Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 - `src/search.rs`: grouped results (unit-tested)
 - `src/calc.rs`: the calculator answer (unit-tested)
 - `src/lens.rs`, `src/lens.hlsl`: Mac glass, from FLOAT (to become a shared crate)
+- `src/dock.rs`: the Dock's visuals: magnification, labels, dots, bounces (unit-tested)
+- `src/dockwin.rs`: the Dock's window: screen room, clicks, what's open, launching
+- `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward
 - `src/stage.rs`: the stand-in desktop for testing

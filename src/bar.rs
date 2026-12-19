@@ -210,15 +210,15 @@ pub struct Card {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
-    label: D2D1_COLOR_F,
-    secondary: D2D1_COLOR_F,
+    pub label: D2D1_COLOR_F,
+    pub secondary: D2D1_COLOR_F,
     placeholder: D2D1_COLOR_F,
     selection: D2D1_COLOR_F,
     highlight: D2D1_COLOR_F,
     accent: Color,
-    tint: Color,
-    rim: Color,
-    shadow: f32,
+    pub tint: Color,
+    pub rim: Color,
+    pub shadow: f32,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
