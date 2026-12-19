@@ -34,19 +34,24 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 
-/// An icon at rest (a Mac's Dock defaults to about this).
+/// An icon's square at rest, as a Mac's Dock tile. As on Apple's icon
+/// grid (824 of 1024), the picture itself takes the middle `BODY` of it,
+/// whatever margin Windows drew it with, so every icon looks one size.
 pub const ICON: f32 = 48.0;
-/// The room each icon takes along the Dock.
-const TILE: f32 = 58.0;
-/// From the glass's ends to the first and last tiles.
-const PAD_X: f32 = 5.0;
-pub const DOCK_H: f32 = 68.0;
-/// The icons' top, down from the glass's top.
-const ICON_TOP: f32 = 8.0;
-/// macOS 26's Dock is a very round slab.
-const RADIUS: f32 = 25.0;
+const BODY: f32 = 0.82;
+/// The room each icon takes along the Dock: the icons' bodies end up
+/// about a quarter of a body apart, as a Mac's.
+const TILE: f32 = 50.0;
+/// From the glass's ends to the first and last tiles: with the tile's own
+/// margin, the same space as above the icons.
+const PAD_X: f32 = 4.0;
+pub const DOCK_H: f32 = 62.0;
+/// The icons' squares' top, down from the glass's top.
+const ICON_TOP: f32 = 4.5;
+/// macOS 26's Dock: a round slab, not a pill.
+const RADIUS: f32 = 22.0;
 /// The divider between the apps and the Recycle Bin.
-const DIVIDER_W: f32 = 17.0;
+const DIVIDER_W: f32 = 12.0;
 /// The pointed-at icon's size, times its rest size.
 pub const MAGNIFY: f32 = 1.6;
 /// How many tiles to each side the growing reaches.
@@ -54,9 +59,9 @@ const REACH: f32 = 2.6;
 /// The room above the glass: grown icons, bounces and the name.
 pub const HEADROOM: f32 = 116.0;
 /// Under the glass, to the bottom of the screen (it floats, as macOS 26's).
-pub const BOTTOM_GAP: f32 = 6.0;
+pub const BOTTOM_GAP: f32 = 5.0;
 /// What a launch bounce rises (Apple's is about half an icon) and lasts.
-const BOUNCE_H: f32 = 26.0;
+const BOUNCE_H: f32 = 24.0;
 const BOUNCE_S: f32 = 0.62;
 /// An app asking for attention jumps higher, three times.
 const ATTENTION_H: f32 = 36.0;
@@ -64,11 +69,15 @@ const ATTENTION_BOUNCES: u32 = 3;
 /// Launch bounces stop after this long whatever happens.
 const BOUNCE_LIMIT_S: f32 = 15.0;
 /// The name above an icon.
-const LABEL_H: f32 = 26.0;
-const LABEL_PAD: f32 = 11.0;
-const LABEL_GAP: f32 = 10.0;
+const LABEL_H: f32 = 24.0;
+const LABEL_PAD: f32 = 10.0;
+const LABEL_GAP: f32 = 6.0;
 const LABEL_SIZE: f32 = 13.0;
-const DOT: f32 = 4.5;
+const LABEL_RADIUS: f32 = 7.0;
+/// The dot under an open app, and its centre's height above the glass's
+/// bottom: in the room under the icon, not on the edge.
+const DOT: f32 = 4.0;
+const DOT_Y: f32 = 5.5;
 
 const AMOUNT: (f32, f32) = (0.2, 1.0);
 const PRESENCE: (f32, f32) = (0.35, 1.0);
@@ -206,6 +215,35 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 
 fn surface(graphics: &CompositionGraphicsDevice, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
     graphics.CreateDrawingSurface(Size { Width: w.ceil().max(1.0), Height: h.ceil().max(1.0) }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
+}
+
+/// Where an icon's picture goes on Apple's grid: the part of the bitmap
+/// (`size` px square, premultiplied BGRA) that's drawn on, and the rect in
+/// a `square` px square it's scaled into: its longer side `BODY` of the
+/// square, centred.
+fn on_grid(bgra: &[u8], size: u32, square: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let n = size as usize;
+    let (mut l, mut t, mut r, mut b) = (n, n, 0usize, 0usize);
+    for y in 0..n {
+        for x in 0..n {
+            if bgra.get((y * n + x) * 4 + 3).copied().unwrap_or(0) > 24 {
+                l = l.min(x);
+                r = r.max(x + 1);
+                t = t.min(y);
+                b = b.max(y + 1);
+            }
+        }
+    }
+    if r <= l || b <= t {
+        let all = D2D_RECT_F { left: 0.0, top: 0.0, right: size as f32, bottom: size as f32 };
+        return (all, D2D_RECT_F { left: 0.0, top: 0.0, right: square, bottom: square });
+    }
+    let (w, h) = ((r - l) as f32, (b - t) as f32);
+    let k = BODY * square / w.max(h);
+    let (dw, dh) = (w * k, h * k);
+    let from = D2D_RECT_F { left: l as f32, top: t as f32, right: r as f32, bottom: b as f32 };
+    let to = D2D_RECT_F { left: (square - dw) / 2.0, top: (square - dh) / 2.0, right: (square + dw) / 2.0, bottom: (square + dh) / 2.0 };
+    (from, to)
 }
 
 fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
@@ -414,9 +452,10 @@ impl Dock {
                 t.big = None;
                 t.shown = Shown::Nothing;
             }
-            self.shadow.SetBlurRadius(14.0 * scale)?;
-            self.shadow.SetOffset(Vector3 { X: 0.0, Y: 3.0 * scale, Z: 0.0 })?;
-            self.shadow.SetOpacity(self.palette.shadow * 0.8)?;
+            // A Mac's Dock barely casts a shadow: wide and faint.
+            self.shadow.SetBlurRadius(28.0 * scale)?;
+            self.shadow.SetOffset(Vector3 { X: 0.0, Y: 6.0 * scale, Z: 0.0 })?;
+            self.shadow.SetOpacity(self.palette.shadow * 0.35)?;
             self.label_for = None;
         }
         self.dirty = true;
@@ -641,7 +680,10 @@ impl Dock {
                     px.size * 4,
                     &D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() },
                 )?;
-                dc.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: size as f32, bottom: size as f32 }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                // Onto Apple's grid: the drawn part, whatever its margin,
+                // fills the middle of the square, centred.
+                let (from, to) = on_grid(&px.bgra, px.size, size as f32);
+                dc.DrawBitmap2(&bmp, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&from), None);
                 Ok(())
             })?;
             Ok(s)
@@ -663,7 +705,7 @@ impl Dock {
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
         paint(&s, |dc| unsafe {
-            let inset = size * 0.08;
+            let inset = size * (1.0 - BODY) / 2.0;
             let r = D2D_RECT_F { left: inset, top: inset, right: size - inset, bottom: size - inset };
             let fill = dc.CreateSolidColorBrush(&rgba(0.55, 0.57, 0.62, 1.0), None)?;
             dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: size * 0.22, radiusY: size * 0.22 }, &fill);
@@ -855,7 +897,7 @@ impl Dock {
                 let line = self.divider(divider)?;
                 divider += 1;
                 let hair = s.max(1.0).round();
-                let h = DOCK_H * 0.52 * s;
+                let h = DOCK_H * 0.56 * s;
                 line.SetSize(Vector2 { X: hair, Y: h })?;
                 line.SetOffset(Vector3 { X: (spot.left + spot.width / 2.0 - hair / 2.0).round(), Y: top + (DOCK_H * s - h) / 2.0, Z: 0.0 })?;
                 line.SetOpacity(presence)?;
@@ -905,7 +947,7 @@ impl Dock {
             t.icon.SetIsVisible(has_picture)?;
             t.press.SetIsVisible(self.pressed.as_deref() == Some(t.info.key.as_str()))?;
             let r = DOT * s.max(1.0) / 2.0;
-            t.dot.SetOffset(Vector3 { X: (cx - r).round(), Y: (top + DOCK_H * s - 5.0 * s - r).round(), Z: 0.0 })?;
+            t.dot.SetOffset(Vector3 { X: (cx - r).round(), Y: (top + (DOCK_H - DOT_Y) * s - r).round(), Z: 0.0 })?;
             if self.inside && !t.leaving && self.pointer_px() >= spot.left && self.pointer_px() < spot.left + spot.width {
                 hovered = Some(i);
             }
@@ -985,10 +1027,12 @@ impl Dock {
         }
         let spot = self.spots[i];
         let t = &self.tiles[i];
-        let icon_top = t.icon.Offset()?.Y + t.bounce.as_ref().map(|b| b.height()).unwrap_or(0.0) * s;
+        let margin = (1.0 - BODY) / 2.0 * t.icon.Size()?.Y;
+        let icon_top = t.icon.Offset()?.Y + margin + t.bounce.as_ref().map(|b| b.height()).unwrap_or(0.0) * s;
         let size = self.label.Size()?;
         let x = (spot.left + spot.width / 2.0 - size.X / 2.0).clamp(0.0, (self.size.0 - size.X).max(0.0));
-        let resting_top = self.glass_top() + ICON_TOP * s - (MAGNIFY - 1.0) * ICON * s * self.amount.value.clamp(0.0, 1.0);
+        let grown = ICON * (1.0 + (MAGNIFY - 1.0) * self.amount.value.clamp(0.0, 1.0));
+        let resting_top = self.glass_top() + (ICON_TOP + ICON) * s - grown * (1.0 + BODY) / 2.0 * s;
         let y = icon_top.min(resting_top) - LABEL_GAP * s - size.Y;
         self.label.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0.0 })?;
         self.label.SetIsVisible(true)
@@ -1010,7 +1054,7 @@ impl Dock {
         let surf = surface(&self.graphics, w, h)?;
         let p = self.palette;
         paint(&surf, |dc| unsafe {
-            let r = h / 2.0;
+            let r = LABEL_RADIUS * s;
             let shape = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, radiusX: r, radiusY: r };
             let fill = if p.dark { rgba(0.13, 0.13, 0.14, 0.86) } else { rgba(0.97, 0.97, 0.98, 0.92) };
             dc.FillRoundedRectangle(&shape, &dc.CreateSolidColorBrush(&fill, None)?);
@@ -1032,6 +1076,22 @@ impl Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_land_on_the_grid() {
+        // A 10 px picture with a 3 px margin on the left and top.
+        let mut px = vec![0u8; 16 * 16 * 4];
+        for y in 3..13 {
+            for x in 3..9 {
+                px[(y * 16 + x) * 4 + 3] = 255;
+            }
+        }
+        let (from, to) = on_grid(&px, 16, 100.0);
+        assert_eq!((from.left, from.top, from.right, from.bottom), (3.0, 3.0, 9.0, 13.0));
+        assert!((to.bottom - to.top - 82.0).abs() < 1e-3);
+        assert!(((to.left + to.right) / 2.0 - 50.0).abs() < 1e-3);
+        assert!(((to.top + to.bottom) / 2.0 - 50.0).abs() < 1e-3);
+    }
 
     #[test]
     fn growth_is_a_bell() {

@@ -37,7 +37,12 @@ const WM_DOCK_ICON: u32 = WM_APP + 32;
 pub const WM_DOCK_TEST: u32 = WM_APP + 33;
 /// Windows' app bar news (wparam: ABN_*).
 const WM_DOCK_BAR: u32 = WM_APP + 34;
+/// `tide --taskbar hide|show` for a running TIDE: wparam 1 hides.
+pub const WM_DOCK_TASKBAR: u32 = WM_APP + 35;
 const REFRESH_TIMER: usize = 1;
+/// While Windows' taskbar is hidden: check it stays hidden.
+const TASKBAR_TIMER: usize = 2;
+const TASKBAR_MS: u32 = 2000;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// What's open is looked at again this long after the shell's news.
 const REFRESH_MS: u32 = 120;
@@ -97,6 +102,8 @@ struct DockApp {
     /// Apps opened from the Dock and not yet showing a window.
     launching: Vec<(String, Instant)>,
     shell_msg: u32,
+    /// Explorer's "the taskbar was made again" message.
+    taskbar_msg: u32,
     last_frame: Instant,
     frames: u32,
     frame_work: f32,
@@ -167,6 +174,7 @@ pub fn start(device: &ID3D11Device, palette: crate::bar::Palette, stage: Option<
             lens = Some(l);
         }
         let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let app = DockApp {
             hwnd,
             dock,
@@ -187,6 +195,7 @@ pub fn start(device: &ID3D11Device, palette: crate::bar::Palette, stage: Option<
             pressed: None,
             launching: Vec::new(),
             shell_msg,
+            taskbar_msg,
             last_frame: Instant::now(),
             frames: 0,
             frame_work: 0.0,
@@ -206,6 +215,12 @@ pub fn start(device: &ID3D11Device, palette: crate::bar::Palette, stage: Option<
             let _ = d.dock.appear();
             d.render_glass();
         });
+        if with_dock(|d| d.stage.is_none()).unwrap_or(false) {
+            crate::taskbar::start();
+            if crate::taskbar::wanted() {
+                SetTimer(hwnd, TASKBAR_TIMER, TASKBAR_MS, None);
+            }
+        }
         Ok(())
     }
 }
@@ -257,6 +272,9 @@ pub fn set_palette(palette: crate::bar::Palette) {
 
 /// TIDE is quitting: give the room back.
 pub fn quit() {
+    if with_dock(|d| d.stage.is_none()).unwrap_or(false) && crate::taskbar::wanted() {
+        crate::taskbar::restore();
+    }
     let hwnd = with_dock(|d| {
         if d.appbar {
             let mut abd = appbar_data(d.hwnd);
@@ -628,6 +646,14 @@ impl DockApp {
 
 unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let shell = with_dock(|d| d.shell_msg).unwrap_or(u32::MAX);
+    let taskbar_made = with_dock(|d| d.taskbar_msg).unwrap_or(u32::MAX);
+    if msg == taskbar_made && taskbar_made != 0 {
+        // Explorer restarted: its taskbar is back.
+        if with_dock(|d| d.stage.is_none()).unwrap_or(false) && crate::taskbar::wanted() {
+            crate::taskbar::hide();
+        }
+        return LRESULT(0);
+    }
     if msg == shell && shell != 0 {
         let code = wparam.0 & 0x7FFF | (wparam.0 & 0x8000);
         let other = HWND(lparam.0);
@@ -740,6 +766,22 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_DOCK_TASKBAR => {
+            if with_dock(|d| d.stage.is_none()).unwrap_or(false) {
+                if wparam.0 == 1 {
+                    crate::taskbar::hide();
+                    SetTimer(hwnd, TASKBAR_TIMER, TASKBAR_MS, None);
+                } else {
+                    let _ = KillTimer(hwnd, TASKBAR_TIMER);
+                    crate::taskbar::show();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TASKBAR_TIMER => {
+            crate::taskbar::keep_hidden();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == REFRESH_TIMER => {

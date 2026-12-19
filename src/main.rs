@@ -24,6 +24,7 @@
 //!   --query TEXT         start with TEXT typed
 //!   --slow               motion at an eighth of the speed
 //!   --no-dock            without the Dock
+//!   --taskbar hide|show  hide Windows' taskbar while the Dock runs, or not
 
 #![windows_subsystem = "windows"]
 
@@ -41,6 +42,7 @@ mod rank;
 mod search;
 mod spring;
 mod stage;
+mod taskbar;
 mod tasks;
 mod text;
 
@@ -1623,7 +1625,17 @@ fn dock_test(args: &[String]) -> Option<(usize, f32)> {
 /// Commands for a copy that's already running. True if one was sent.
 fn send_to_running(args: &[String]) -> bool {
     unsafe {
+        let taskbar = args.iter().position(|a| a == "--taskbar").and_then(|i| args.get(i + 1)).map(|v| v == "hide");
         let hwnd = FindWindowW(CLASS, None);
+        if let Some(hide) = taskbar {
+            let dock = FindWindowW(dockwin::CLASS, None);
+            if dock.0 != 0 {
+                PostMessageW(dock, dockwin::WM_DOCK_TASKBAR, WPARAM(hide as usize), LPARAM(0));
+            } else {
+                taskbar::want(hide);
+            }
+            return true;
+        }
         if hwnd.0 == 0 {
             return false;
         }

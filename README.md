@@ -46,10 +46,17 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
 ### The Dock
 
-- A floating shelf of Mac glass along the bottom of the screen, with
-  48 px icons, as macOS 26 draws it. It takes its own room, so maximized
-  windows stop above it (Windows' taskbar stays; set it to hide itself
-  for the full Mac look).
+- A floating shelf of Mac glass along the bottom of the screen, on a
+  Mac's proportions: 48 pt icon squares 50 pt apart, every icon put on
+  Apple's icon grid (its picture 82% of the square, centred, whatever
+  margin Windows drew it with) so they all look one size, room under
+  them for the dots, a round slab and a faint shadow. It takes its own
+  room, so maximized windows stop above it.
+- One bar, as on a Mac: `tide --taskbar hide` hides Windows' taskbar
+  while the Dock runs (it's set to hide itself, and kept out of sight).
+  Its setting from before is written down and put back whenever TIDE
+  quits, and at the next start if TIDE was stopped; `tide --taskbar show`
+  turns it off. Off unless asked for.
 - First run keeps File Explorer, then the apps pinned to the taskbar, in
   the taskbar's order, then Settings. Open apps that aren't kept join
   after them; a divider and the Recycle Bin close the row. Kept apps are
@@ -111,5 +118,6 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 - `src/lens.rs`, `src/lens.hlsl`: Mac glass, from FLOAT (to become a shared crate)
 - `src/dock.rs`: the Dock's visuals: magnification, labels, dots, bounces (unit-tested)
 - `src/dockwin.rs`: the Dock's window: screen room, clicks, what's open, launching
+- `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back
 - `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward
 - `src/stage.rs`: the stand-in desktop for testing
