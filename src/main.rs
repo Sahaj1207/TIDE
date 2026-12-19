@@ -163,6 +163,7 @@ struct App {
     pump: Pump,
     last_frame: Instant,
     frames: u32,
+    frame_work: f32,
     /// The pointer's last position on screen, so a list appearing or
     /// changing under a still pointer doesn't move the selection.
     mouse_at: POINT,
@@ -377,6 +378,7 @@ impl App {
         if self.bar.moving() && self.state != State::Hidden && !self.pump.running() {
             self.last_frame = Instant::now();
             self.frames = 0;
+            self.frame_work = 0.0;
             self.pump.run(true);
         }
     }
@@ -391,13 +393,16 @@ impl App {
             dt /= 8.0;
         }
         self.last_frame = now;
+        let work = Instant::now();
         let moving = self.bar.step(dt).unwrap_or(false);
         if self.bar.using_lens || self.stage.is_some() {
             self.render_glass();
         }
+        let ms = work.elapsed().as_secs_f32() * 1000.0;
+        self.frame_work = self.frame_work.max(ms);
         self.frames += 1;
         if !moving || self.state == State::Hidden {
-            info!("motion: settled after {} frames", self.frames);
+            info!("motion: settled after {} frames, longest frame's work {:.1} ms", self.frames, self.frame_work);
             self.pump.run(false);
             // Settled: the window shrinks to what's left.
             self.fit_window();
@@ -1730,6 +1735,7 @@ fn main() -> windows::core::Result<()> {
             pump: Pump::start(hwnd),
             last_frame: Instant::now(),
             frames: 0,
+            frame_work: 0.0,
             mouse_at: cursor(),
             pressed_row: None,
         };

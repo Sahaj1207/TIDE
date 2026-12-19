@@ -65,12 +65,25 @@ const TITLE_SIZE: f32 = 15.0;
 const DETAIL_SIZE: f32 = 13.0;
 const HEADER_SIZE: f32 = 12.0;
 
+/// How far inside the piece it goes back under (logical px) before a
+/// leaving piece is hidden: past the glass's merge width, so hiding it
+/// changes nothing on screen.
+const TUCKED: f32 = 16.0;
+/// Leaving: quick and without a bounce, as things go away on a Mac.
+const LEAVE: (f32, f32) = (0.3, 1.0);
+
 /// The preview card, right of the results.
 pub const PREVIEW_W: f32 = 300.0;
 const CARD_MIN_H: f32 = 340.0;
 const CARD_PAD: f32 = 20.0;
 const FACT_H: f32 = 20.0;
 const FACT_LABEL_W: f32 = 74.0;
+
+/// Arriving springs (response s, damping): a little give, as a drop settling.
+const PANEL_GROW: (f32, f32) = (0.42, 0.74);
+const PANEL_DROP: (f32, f32) = (0.38, 0.7);
+const CARD_GROW: (f32, f32) = (0.42, 0.78);
+const CARD_SLIDE: (f32, f32) = (0.4, 0.72);
 
 /// What moves, and where it's heading. Lengths in logical px, except the
 /// highlight's (px in the panel).
@@ -98,12 +111,12 @@ impl Motion {
             panel_on: false,
             panel_leaving: false,
             // A little give, as a drop settling.
-            panel_grow: Spring::new(0.42, 0.74),
-            panel_drop: Spring::new(0.38, 0.7),
+            panel_grow: Spring::new(PANEL_GROW.0, PANEL_GROW.1),
+            panel_drop: Spring::new(PANEL_DROP.0, PANEL_DROP.1),
             card_on: false,
             card_leaving: false,
-            card_grow: Spring::new(0.42, 0.78),
-            card_slide: Spring::new(0.4, 0.72),
+            card_grow: Spring::new(CARD_GROW.0, CARD_GROW.1),
+            card_slide: Spring::new(CARD_SLIDE.0, CARD_SLIDE.1),
             highlight_on: false,
             // Quick and calm, as the selection moves in macOS lists.
             highlight_y: Spring::new(0.24, 0.86),
@@ -116,7 +129,10 @@ impl Motion {
     }
 
     fn moving(&self) -> bool {
-        [&self.panel_grow, &self.panel_drop, &self.card_grow, &self.card_slide, &self.highlight_y].iter().any(|s| s.moving())
+        let panel = self.panel_on && (self.panel_grow.moving() || self.panel_drop.moving());
+        let card = self.card_on && (self.card_grow.moving() || self.card_slide.moving());
+        let highlight = self.highlight_on && self.panel_on && self.highlight_y.moving();
+        panel || card || highlight
     }
 
     fn step(&mut self, dt: f32) {
@@ -909,6 +925,8 @@ impl Bar {
                     m.panel_drop.launch(-(BAR_H + GAP) + 6.0, 0.0);
                     m.highlight_on = false;
                 }
+                m.panel_grow.tune(PANEL_GROW.0, PANEL_GROW.1);
+                m.panel_drop.tune(PANEL_DROP.0, PANEL_DROP.1);
                 m.panel_on = true;
                 m.panel_leaving = false;
                 self.panel.show(true)?;
@@ -918,10 +936,13 @@ impl Bar {
             m.panel_drop.target = 0.0;
         } else if m.panel_on && was > 0.0 {
             // Back into the bar it came from.
+            // Back into the bar it came from, all the way under it.
             m.panel_leaving = true;
             m.highlight_on = false;
-            m.panel_grow.target = BAR_H;
-            m.panel_drop.target = -(BAR_H + GAP) + 6.0;
+            m.panel_grow.tune(LEAVE.0, LEAVE.1);
+            m.panel_drop.tune(LEAVE.0, LEAVE.1);
+            m.panel_grow.target = BAR_H - 2.0 * TUCKED - 4.0;
+            m.panel_drop.target = -(BAR_H + GAP) + TUCKED + 2.0;
             fade(&self.compositor, &self.panel.content, 1.0, 0.0, 90.0, 0.0)?;
         }
         if !self.motion {
@@ -946,6 +967,8 @@ impl Bar {
                     m.card_slide.launch(-PREVIEW_W * 0.42, 0.0);
                     m.card_grow.launch((self.panel_h * 0.7).max(BAR_H), h);
                 }
+                m.card_grow.tune(CARD_GROW.0, CARD_GROW.1);
+                m.card_slide.tune(CARD_SLIDE.0, CARD_SLIDE.1);
                 m.card_on = true;
                 m.card_leaving = false;
                 self.card.show(true)?;
@@ -954,9 +977,12 @@ impl Bar {
             m.card_grow.target = h;
             m.card_slide.target = 0.0;
         } else if m.card_on && was > 0.0 {
+            // Back under the results, all the way.
             m.card_leaving = true;
-            m.card_slide.target = -PREVIEW_W * 0.42;
-            m.card_grow.target = (self.panel_h * 0.7).max(BAR_H);
+            m.card_grow.tune(LEAVE.0, LEAVE.1);
+            m.card_slide.tune(LEAVE.0, LEAVE.1);
+            m.card_slide.target = -(PREVIEW_W + GAP + TUCKED + 4.0);
+            m.card_grow.target = (self.panel_h - 2.0 * TUCKED).max(BAR_H);
             self.shown_card = None;
             fade(&self.compositor, &self.card.content, 1.0, 0.0, 80.0, 0.0)?;
         }
@@ -967,7 +993,7 @@ impl Bar {
         Ok(true)
     }
 
-    /// Whether anything is still on its way.
+    /// Whether anything shown is still on its way.
     pub fn moving(&self) -> bool {
         self.m.moving()
     }
@@ -975,12 +1001,17 @@ impl Bar {
     /// Move everything on by `dt` seconds. True while still moving.
     pub fn step(&mut self, dt: f32) -> Result<bool> {
         self.m.step(dt);
-        if self.m.panel_leaving && !self.m.panel_grow.moving() && !self.m.panel_drop.moving() {
+        // A leaving piece goes as soon as it's covered, not when its spring
+        // has quite finished (that last stretch only shows as a hang).
+        let m = &self.m;
+        let panel_covered = GAP + m.panel_drop.value + m.panel_grow.value <= -TUCKED;
+        let card_covered = GAP + m.card_slide.value + PREVIEW_W <= -TUCKED && m.card_grow.value <= self.panel_h.max(BAR_H) - TUCKED + 0.5;
+        if self.m.panel_leaving && (panel_covered || !self.m.panel_grow.moving() && !self.m.panel_drop.moving()) {
             self.m.panel_on = false;
             self.m.panel_leaving = false;
             self.panel.show(false)?;
         }
-        if self.m.card_leaving && !self.m.card_slide.moving() && !self.m.card_grow.moving() {
+        if self.m.card_leaving && (card_covered || !self.m.panel_on || !self.m.card_slide.moving() && !self.m.card_grow.moving()) {
             self.m.card_on = false;
             self.m.card_leaving = false;
             self.card.show(false)?;

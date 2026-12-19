@@ -20,6 +20,13 @@ impl Spring {
         Spring { value: 0.0, velocity: 0.0, target: 0.0, stiffness: omega * omega, friction: 2.0 * damping * omega }
     }
 
+    /// A different feel from here on, keeping where it is and its speed.
+    pub fn tune(&mut self, response: f32, damping: f32) {
+        let omega = std::f32::consts::TAU / response;
+        self.stiffness = omega * omega;
+        self.friction = 2.0 * damping * omega;
+    }
+
     /// Jump to `v` and stay there.
     pub fn snap(&mut self, v: f32) {
         self.value = v;

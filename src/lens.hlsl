@@ -68,15 +68,21 @@ float smoothUnion(float a, float b, float k)
     return min(a, b) - h * h * k * 0.25;
 }
 
+// Only the two nearest shapes blend: a third one tucked under them (a
+// piece coming or going) mustn't make the others flow together.
 float distanceAt(float2 p)
 {
-    float d = 1e6;
+    float first = 1e6, second = 1e6;
     [unroll] for (int i = 0; i < 3; i++)
     {
         if (corners[i].w > 0.5)
-            d = smoothUnion(d, shapeDistance(p, rects[i], corners[i]), merge);
+        {
+            float d = shapeDistance(p, rects[i], corners[i]);
+            second = min(second, max(first, d));
+            first = min(first, d);
+        }
     }
-    return d;
+    return smoothUnion(first, second, merge);
 }
 
 float2 outward(float2 p)
