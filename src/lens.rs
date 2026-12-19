@@ -391,6 +391,13 @@ impl Lens {
         self.watch = area;
     }
 
+    /// Draw from the next frame whatever changed (the glass moved).
+    pub fn invalidate(&mut self) {
+        if self.capture.as_ref().is_some_and(|c| c.pool.is_some()) {
+            self.primed = false;
+        }
+    }
+
     /// Where the glass's own window draws (desktop px).
     pub fn own(&mut self, area: Option<RECT>) {
         self.own = area;

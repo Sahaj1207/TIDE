@@ -202,7 +202,17 @@ pub fn start(device: &ID3D11Device, palette: crate::bar::Palette, stage: Option<
             hidden: false,
             saver: energy_saver(),
         };
+        let real = app.stage.is_none();
         DOCK.with(|cell| *cell.borrow_mut() = Some(app));
+        if real {
+            // Windows' taskbar goes first, so the Dock appears once, in its
+            // place, instead of above the taskbar and then jumping down
+            // while the taskbar slides away over it.
+            crate::taskbar::start();
+            if crate::taskbar::wanted() {
+                crate::taskbar::wait_for_room();
+            }
+        }
         with_dock(|d| {
             d.place();
             d.refresh();
@@ -215,11 +225,8 @@ pub fn start(device: &ID3D11Device, palette: crate::bar::Palette, stage: Option<
             let _ = d.dock.appear();
             d.render_glass();
         });
-        if with_dock(|d| d.stage.is_none()).unwrap_or(false) {
-            crate::taskbar::start();
-            if crate::taskbar::wanted() {
-                SetTimer(hwnd, TASKBAR_TIMER, TASKBAR_MS, None);
-            }
+        if real && crate::taskbar::wanted() {
+            SetTimer(hwnd, TASKBAR_TIMER, TASKBAR_MS, None);
         }
         Ok(())
     }
@@ -305,8 +312,8 @@ impl DockApp {
                 (st.area.left, st.area.right, st.area.bottom.min(work.bottom) - (18.0 * st.scale) as i32)
             }
             None => {
-                // Room kept for the glass and a little above it.
-                let strip = ((below + 8.0) * s).round() as i32;
+                // As on a Mac, windows reach down to the glass's top.
+                let strip = ((below + 2.0) * s).round() as i32;
                 let mut abd = appbar_data(self.hwnd);
                 unsafe {
                     if !self.appbar {
@@ -338,7 +345,12 @@ impl DockApp {
         if let Some(l) = self.lens.as_mut() {
             l.watch(Some(watch_area(band)));
         }
+        if let Some(l) = self.lens.as_mut() {
+            // A new place: what's behind the glass is new too.
+            l.invalidate();
+        }
         self.use_lens_brush();
+        self.render_glass();
     }
 
     /// Clicks go to the glass, or (`wide`) to everything near it.

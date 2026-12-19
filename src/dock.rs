@@ -34,37 +34,39 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 
-/// An icon's square at rest, as a Mac's Dock tile. As on Apple's icon
-/// grid (824 of 1024), the picture itself takes the middle `BODY` of it,
-/// whatever margin Windows drew it with, so every icon looks one size.
-pub const ICON: f32 = 48.0;
+/// An icon's square at rest: a Mac's Dock at its default size (64 pt; a
+/// 125% Windows screen is about as many points wide as a MacBook Air's).
+/// As on Apple's icon grid (824 of 1024), the picture itself takes the
+/// middle `BODY` of it, whatever margin Windows drew it with, so every
+/// icon looks one size.
+pub const ICON: f32 = 64.0;
 const BODY: f32 = 0.82;
-/// The room each icon takes along the Dock: the icons' bodies end up
-/// about a quarter of a body apart, as a Mac's.
-const TILE: f32 = 50.0;
-/// From the glass's ends to the first and last tiles: with the tile's own
+/// The room each icon takes along the Dock: as on a Mac, the squares sit
+/// edge to edge, and the gaps are their margins (a fifth of an icon).
+const TILE: f32 = 64.0;
+/// From the glass's ends to the first and last tiles: with the icon's own
 /// margin, the same space as above the icons.
 const PAD_X: f32 = 4.0;
-pub const DOCK_H: f32 = 62.0;
+pub const DOCK_H: f32 = 76.0;
 /// The icons' squares' top, down from the glass's top.
-const ICON_TOP: f32 = 4.5;
+const ICON_TOP: f32 = 4.0;
 /// macOS 26's Dock: a round slab, not a pill.
-const RADIUS: f32 = 22.0;
+const RADIUS: f32 = 26.0;
 /// The divider between the apps and the Recycle Bin.
-const DIVIDER_W: f32 = 12.0;
+const DIVIDER_W: f32 = 16.0;
 /// The pointed-at icon's size, times its rest size.
-pub const MAGNIFY: f32 = 1.6;
+pub const MAGNIFY: f32 = 1.5;
 /// How many tiles to each side the growing reaches.
 const REACH: f32 = 2.6;
 /// The room above the glass: grown icons, bounces and the name.
-pub const HEADROOM: f32 = 116.0;
+pub const HEADROOM: f32 = 124.0;
 /// Under the glass, to the bottom of the screen (it floats, as macOS 26's).
-pub const BOTTOM_GAP: f32 = 5.0;
+pub const BOTTOM_GAP: f32 = 4.0;
 /// What a launch bounce rises (Apple's is about half an icon) and lasts.
-const BOUNCE_H: f32 = 24.0;
+const BOUNCE_H: f32 = 30.0;
 const BOUNCE_S: f32 = 0.62;
 /// An app asking for attention jumps higher, three times.
-const ATTENTION_H: f32 = 36.0;
+const ATTENTION_H: f32 = 44.0;
 const ATTENTION_BOUNCES: u32 = 3;
 /// Launch bounces stop after this long whatever happens.
 const BOUNCE_LIMIT_S: f32 = 15.0;
@@ -77,7 +79,7 @@ const LABEL_RADIUS: f32 = 7.0;
 /// The dot under an open app, and its centre's height above the glass's
 /// bottom: in the room under the icon, not on the edge.
 const DOT: f32 = 4.0;
-const DOT_Y: f32 = 5.5;
+const DOT_Y: f32 = 6.0;
 
 const AMOUNT: (f32, f32) = (0.2, 1.0);
 const PRESENCE: (f32, f32) = (0.35, 1.0);

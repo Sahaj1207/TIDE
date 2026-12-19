@@ -124,6 +124,24 @@ pub fn hide() {
     info!("taskbar: hidden");
 }
 
+/// Wait (at most 0.4 s) for Windows to give back the room the taskbar
+/// kept, so the Dock is placed once, at the bottom.
+pub fn wait_for_room() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SystemParametersInfoW, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let start = std::time::Instant::now();
+    while start.elapsed().as_millis() < 400 {
+        let mut work = RECT::default();
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            if work.bottom >= GetSystemMetrics(SM_CYSCREEN) - 2 {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 /// Hide any of the taskbar's windows that came back (Explorer restarted, a
 /// display was added). Cheap: a few window lookups.
 pub fn keep_hidden() {
