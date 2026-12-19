@@ -16,8 +16,8 @@ cbuffer Lens : register(b0)
 {
     float2 origin;      // island window top-left in the capture, px
     float2 screenSize;  // capture size, px
-    float4 rects[2];    // per shape: centre x, centre y, half width, half height
-    float4 corners[2];  // per shape: top radius, bottom radius, corner power, on (0/1)
+    float4 rects[3];    // per shape: centre x, centre y, half width, half height
+    float4 corners[3];  // per shape: top radius, bottom radius, corner power, on (0/1)
     float bevel;
     float refraction;
     float blurRadius;
@@ -57,7 +57,7 @@ float shapeDistance(float2 p, float4 rect, float4 corner)
 float distanceAt(float2 p)
 {
     float d = 1e6;
-    [unroll] for (int i = 0; i < 2; i++)
+    [unroll] for (int i = 0; i < 3; i++)
     {
         if (corners[i].w > 0.5)
             d = min(d, shapeDistance(p, rects[i], corners[i]));

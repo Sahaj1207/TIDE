@@ -1,7 +1,8 @@
 //! The search bar and its results, drawn by Windows' compositor.
 //!
-//! Two pieces of glass, built the same way (a `Slab`): the capsule with the
-//! search field, and under it the results panel. Each is, bottom to top:
+//! Three pieces of glass, built the same way (a `Slab`): the capsule with
+//! the search field, under it the results panel, and beside that the
+//! preview card (Quick Look). Each is, bottom to top:
 //!   shadow  a soft drop shadow in the piece's shape
 //!   glass   Mac glass (lens.rs) or, until it's ready, Windows' blur
 //!   tint    only over Windows' blur, so text stays readable
@@ -62,6 +63,40 @@ const ROW_RIGHT: f32 = 20.0;
 const TITLE_SIZE: f32 = 15.0;
 const DETAIL_SIZE: f32 = 13.0;
 const HEADER_SIZE: f32 = 12.0;
+
+/// The preview card, right of the results.
+pub const PREVIEW_W: f32 = 300.0;
+const CARD_MIN_H: f32 = 340.0;
+const CARD_PAD: f32 = 20.0;
+const FACT_H: f32 = 20.0;
+const FACT_LABEL_W: f32 = 74.0;
+
+/// How tall a card must be for all it shows (logical px).
+fn card_height(c: &Card) -> f32 {
+    let picture = if c.text.is_some() {
+        196.0
+    } else if c.big.is_some() {
+        128.0
+    } else {
+        c.image.as_ref().map(|(_, size)| size + 16.0).unwrap_or(0.0)
+    };
+    let title = if c.title.chars().count() > 30 { 46.0 } else { 24.0 };
+    CARD_PAD + picture + title + 2.0 + 20.0 + 12.0 + c.facts.len() as f32 * FACT_H + CARD_PAD
+}
+
+/// What the preview card shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    pub title: String,
+    pub kind: String,
+    pub facts: Vec<(String, String)>,
+    /// A picture: its source and its size (logical px, square).
+    pub image: Option<(Icon, f32)>,
+    /// A text file's first lines, instead of a picture.
+    pub text: Option<String>,
+    /// A big answer, instead of a picture (the calculator's).
+    pub big: Option<String>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -273,6 +308,12 @@ struct Fonts {
     title: IDWriteTextFormat,
     detail: IDWriteTextFormat,
     header: IDWriteTextFormat,
+    card_title: IDWriteTextFormat,
+    card_kind: IDWriteTextFormat,
+    fact_label: IDWriteTextFormat,
+    fact_value: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
+    big: IDWriteTextFormat,
 }
 
 fn text_format(dwrite: &IDWriteFactory, family: &HSTRING, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
@@ -291,10 +332,32 @@ fn text_format(dwrite: &IDWriteFactory, family: &HSTRING, weight: DWRITE_FONT_WE
 impl Fonts {
     fn new(dwrite: &IDWriteFactory, scale: f32) -> Result<Fonts> {
         let text = HSTRING::from("Segoe UI Variable Text");
+        let card_title = text_format(dwrite, &text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        unsafe {
+            // A long name wraps onto a second line before it's cut.
+            card_title.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            card_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
+        let fact_value = text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        unsafe {
+            // Paths keep their end in view: "C:\Users\…\Projects\TIDE".
+            let sign = dwrite.CreateEllipsisTrimmingSign(&fact_value)?;
+            fact_value.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: '\\' as u32, delimiterCount: 2 }, &sign)?;
+        }
+        let mono = text_format(dwrite, &HSTRING::from("Cascadia Mono"), DWRITE_FONT_WEIGHT_REGULAR, 10.5 * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        unsafe {
+            mono.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
         Ok(Fonts {
             title: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, TITLE_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
             detail: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, DETAIL_SIZE * scale, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             header: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_SEMI_BOLD, HEADER_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            card_title,
+            card_kind: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, 13.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            fact_label: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * scale, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            fact_value,
+            mono,
+            big: text_format(dwrite, &HSTRING::from("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 34.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         })
     }
 }
@@ -314,6 +377,7 @@ pub struct Bar {
     whole: ContainerVisual,
     field: Slab,
     panel: Slab,
+    card: Slab,
     fallback: CompositionBrush,
     pub using_lens: bool,
     tint_brush: CompositionColorBrush,
@@ -332,9 +396,14 @@ pub struct Bar {
     /// The panel's height (logical px), 0 when hidden.
     panel_h: f32,
     rows: Vec<RowSpot>,
-    /// Icons as they arrive, until drawn once (then they live as bitmaps).
-    icon_pixels: HashMap<Icon, Pixels>,
-    bitmaps: HashMap<Icon, Option<ID2D1Bitmap1>>,
+    /// The preview card's height (logical px), 0 when hidden.
+    card_h: f32,
+    /// What the card shows now.
+    shown_card: Option<Card>,
+    /// Icons and pictures as they arrive, by source and size in px, until
+    /// drawn once (then they live as bitmaps).
+    icon_pixels: HashMap<(Icon, u32), Pixels>,
+    bitmaps: HashMap<(Icon, u32), Option<ID2D1Bitmap1>>,
 }
 
 impl Bar {
@@ -376,6 +445,8 @@ impl Bar {
         // The panel first, so the bar's shadow falls on it, not under it.
         let panel = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
         panel.root.SetIsVisible(false)?;
+        let card = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
+        card.root.SetIsVisible(false)?;
         let field = Slab::new(&compositor, &graphics, &whole, &fallback, &tint_brush, &rim_brush)?;
 
         let caret = compositor.CreateSpriteVisual()?;
@@ -391,6 +462,7 @@ impl Bar {
             whole,
             field,
             panel,
+            card,
             fallback,
             using_lens: false,
             tint_brush,
@@ -407,6 +479,8 @@ impl Bar {
             batch: None,
             panel_h: 0.0,
             rows: Vec::new(),
+            card_h: 0.0,
+            shown_card: None,
             icon_pixels: HashMap::new(),
             bitmaps: HashMap::new(),
         })
@@ -436,11 +510,19 @@ impl Bar {
         (self.panel_h > 0.0).then(|| (MARGIN * s, (MARGIN + BAR_H + GAP) * s, BAR_W * s, self.panel_h * s))
     }
 
+    /// The preview card in window px, if shown.
+    pub fn card_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let s = self.scale;
+        (self.card_h > 0.0).then(|| ((MARGIN + BAR_W + GAP) * s, (MARGIN + BAR_H + GAP) * s, PREVIEW_W * s, self.card_h * s))
+    }
+
     /// The window's size for a display `scale`, px: room for the bar, the
-    /// panel when shown, and their shadows.
+    /// panel and card when shown, and their shadows.
     pub fn window_size(&self, scale: f32) -> (i32, i32) {
-        let panel = if self.panel_h > 0.0 { GAP + self.panel_h } else { 0.0 };
-        (((BAR_W + 2.0 * MARGIN) * scale).round() as i32, ((BAR_H + panel + 2.0 * MARGIN) * scale).round() as i32)
+        let below = self.panel_h.max(self.card_h);
+        let below = if below > 0.0 { GAP + below } else { 0.0 };
+        let right = if self.card_h > 0.0 { GAP + PREVIEW_W } else { 0.0 };
+        (((BAR_W + right + 2.0 * MARGIN) * scale).round() as i32, ((BAR_H + below + 2.0 * MARGIN) * scale).round() as i32)
     }
 
     pub fn set_palette(&mut self, palette: Palette) -> Result<()> {
@@ -448,7 +530,7 @@ impl Bar {
         self.tint_brush.SetColor(palette.tint)?;
         self.rim_brush.SetColor(palette.rim)?;
         self.caret_brush.SetColor(palette.accent)?;
-        for slab in [&self.field, &self.panel] {
+        for slab in [&self.field, &self.panel, &self.card] {
             slab.shadow.SetOpacity(palette.shadow)?;
         }
         Ok(())
@@ -465,6 +547,7 @@ impl Bar {
         self.field.set_rect(&self.compositor, &self.graphics, x, y, w, h, h / 2.0, scale, h)?;
         self.field.shadow.SetOpacity(self.palette.shadow)?;
         self.panel.shadow.SetOpacity(self.palette.shadow)?;
+        self.card.shadow.SetOpacity(self.palette.shadow)?;
         self.caret.SetSize(Vector2 { X: (CARET_W * scale).round().max(1.0), Y: (FONT * 1.2 * scale).round() })?;
         self.fonts = Some(Fonts::new(&self.dwrite, scale)?);
         // Icons are drawn at their exact size: new scale, new icons.
@@ -475,20 +558,28 @@ impl Bar {
             self.panel_h = 0.0;
             self.place_panel(ph)?;
         }
+        if self.card_h > 0.0 {
+            let ch = self.card_h;
+            self.card_h = 0.0;
+            self.shown_card = None;
+            self.place_card(ch)?;
+        }
         Ok(())
     }
 
-    /// Paint the glass with Mac glass (brushes for the bar and the panel)
-    /// or Windows' blur (`None`).
-    pub fn set_glass(&mut self, lens: Option<(CompositionBrush, CompositionBrush)>) -> Result<()> {
+    /// Paint the glass with Mac glass (brushes for the bar, the panel and
+    /// the card) or Windows' blur (`None`).
+    pub fn set_glass(&mut self, lens: Option<[CompositionBrush; 3]>) -> Result<()> {
         match &lens {
-            Some((bar, panel)) => {
+            Some([bar, panel, card]) => {
                 self.field.set_glass(bar, true)?;
                 self.panel.set_glass(panel, true)?;
+                self.card.set_glass(card, true)?;
             }
             None => {
                 self.field.set_glass(&self.fallback, false)?;
                 self.panel.set_glass(&self.fallback, false)?;
+                self.card.set_glass(&self.fallback, false)?;
             }
         }
         self.using_lens = lens.is_some();
@@ -534,7 +625,7 @@ impl Bar {
 
     /// Whether (x, y) window px is on the bar or its results.
     pub fn on_glass(&self, x: f32, y: f32) -> bool {
-        self.field.contains(x, y) || self.panel.contains(x, y)
+        self.field.contains(x, y) || self.panel.contains(x, y) || self.card.contains(x, y)
     }
 
     /// Whether (x, y) bar px is over the text (the I-beam cursor shows there).
@@ -676,20 +767,52 @@ impl Bar {
         Ok(true)
     }
 
-    /// An icon arrived from the worker.
-    pub fn add_icon(&mut self, pixels: Pixels) {
-        let want = (ICON * self.scale).round() as u32;
-        if pixels.size == want {
-            self.icon_pixels.insert(pixels.icon.clone(), pixels);
+    /// Show the card `h` logical px tall (0 hides it). True if its size changed.
+    fn place_card(&mut self, h: f32) -> Result<bool> {
+        if (h - self.card_h).abs() < 0.01 {
+            return Ok(false);
         }
+        let was = self.card_h;
+        self.card_h = h;
+        if h <= 0.0 {
+            self.card.root.SetIsVisible(false)?;
+            self.shown_card = None;
+            return Ok(true);
+        }
+        let s = self.scale;
+        let (x, y, w, ch) = self.card_rect().unwrap();
+        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H).max(CARD_MIN_H) * s;
+        self.card.set_rect(&self.compositor, &self.graphics, x, y, w, ch, PANEL_RADIUS * s, s, tallest)?;
+        self.card.root.SetIsVisible(true)?;
+        if was <= 0.0 {
+            // Fade in, sliding out from beside the results.
+            let ease: CompositionEasingFunction = self.compositor.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })?.cast()?;
+            let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrame(0.0, 0.0)?;
+            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+            fade.SetDuration(timespan(180.0))?;
+            self.card.root.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
+            let slide = self.compositor.CreateVector3KeyFrameAnimation()?;
+            slide.InsertKeyFrame(0.0, Vector3 { X: x - 10.0 * s, Y: y, Z: 0.0 })?;
+            slide.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &ease)?;
+            slide.SetDuration(timespan(240.0))?;
+            self.card.root.StartAnimation(&HSTRING::from("Offset"), &slide)?;
+        }
+        Ok(true)
     }
 
-    fn bitmap(&mut self, dc: &ID2D1DeviceContext, icon: &Icon, missing: &mut Vec<Icon>) -> Option<ID2D1Bitmap1> {
-        if let Some(b) = self.bitmaps.get(icon) {
+    /// An icon or picture arrived from the worker.
+    pub fn add_icon(&mut self, pixels: Pixels) {
+        self.icon_pixels.insert((pixels.icon.clone(), pixels.size), pixels);
+    }
+
+    fn bitmap(&mut self, dc: &ID2D1DeviceContext, icon: &Icon, size: u32, missing: &mut Vec<(Icon, u32)>) -> Option<ID2D1Bitmap1> {
+        let key = (icon.clone(), size);
+        if let Some(b) = self.bitmaps.get(&key) {
             return b.clone();
         }
-        let Some(px) = self.icon_pixels.remove(icon) else {
-            missing.push(icon.clone());
+        let Some(px) = self.icon_pixels.remove(&key) else {
+            missing.push(key);
             return None;
         };
         let made = (!px.bgra.is_empty())
@@ -708,14 +831,14 @@ impl Bar {
                 .ok()
             })
             .flatten();
-        self.bitmaps.insert(icon.clone(), made.clone());
+        self.bitmaps.insert(key, made.clone());
         made
     }
 
     /// Draw `results` in the panel with `selected` highlighted, showing or
     /// hiding the panel as needed. Returns whether the panel changed size
     /// (the window must follow) and the icons still to load.
-    pub fn draw_results(&mut self, results: &Results, selected: usize) -> Result<(bool, Vec<Icon>)> {
+    pub fn draw_results(&mut self, results: &Results, selected: usize) -> Result<(bool, Vec<(Icon, u32)>)> {
         let resized = self.place_panel(Self::panel_height(results))?;
         self.rows.clear();
         let mut missing = Vec::new();
@@ -735,7 +858,7 @@ impl Bar {
         let mut y = PANEL_PAD * s;
         let mut headers = Vec::new();
         for section in results.sections.iter().filter(|s| !s.hits.is_empty()) {
-            headers.push((section.title, y));
+            headers.push((section.title.clone(), y));
             y += HEADER_H * s;
             for _ in &section.hits {
                 self.rows.push(RowSpot { top: y, bottom: y + ROW_H * s });
@@ -744,6 +867,7 @@ impl Bar {
         }
         let rows = self.rows.clone();
         let icon_px = (ICON * s).round();
+        let icon_size = icon_px as u32;
 
         // Icons, made into bitmaps before painting (bitmaps belong to the
         // device, so any drawing context can make them).
@@ -751,7 +875,7 @@ impl Bar {
         paint(&surface, |dc| {
             for i in 0..results.len() {
                 let icon = results.hit(i).and_then(|h| h.icon.clone());
-                icons.push(icon.and_then(|ic| self.bitmap(dc, &ic, &mut missing)));
+                icons.push(icon.and_then(|ic| self.bitmap(dc, &ic, icon_size, &mut missing)));
             }
             unsafe {
                 let label = dc.CreateSolidColorBrush(&p.label, None)?;
@@ -761,6 +885,7 @@ impl Bar {
                 let white_soft_b = dc.CreateSolidColorBrush(&white_soft, None)?;
                 let placeholder = dc.CreateSolidColorBrush(&p.placeholder, None)?;
                 for (title, top) in &headers {
+                    let title: &str = title;
                     let t: Vec<u16> = title.encode_utf16().collect();
                     let rect = D2D_RECT_F { left: ROW_ICON_X * s, top: *top + 4.0 * s, right: w - ROW_RIGHT * s, bottom: *top + HEADER_H * s };
                     dc.DrawText(&t, &header_f, &rect, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -775,15 +900,19 @@ impl Bar {
                     let iy = (row.top + (ROW_H * s - icon_px) / 2.0).round();
                     let ix = (ROW_ICON_X * s).round();
                     let dest = D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };
+                    // Rows without a picture (actions) start their text at the edge.
+                    let has_icon = hit.icon.is_some();
                     match &icons[i] {
                         Some(bmp) => dc.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
-                        None => dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: 7.0 * s, radiusY: 7.0 * s }, &placeholder),
+                        None if has_icon => dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: 7.0 * s, radiusY: 7.0 * s }, &placeholder),
+                        None => {}
                     }
+                    let text_x = if has_icon { ROW_TEXT_X } else { ROW_ICON_X };
                     let title: Vec<u16> = hit.title.encode_utf16().collect();
                     let detail: Vec<u16> = hit.detail.encode_utf16().collect();
                     let right = w - ROW_RIGHT * s;
                     let detail_w = if detail.is_empty() { 0.0 } else { 130.0 * s };
-                    let title_rect = D2D_RECT_F { left: ROW_TEXT_X * s, top: row.top, right: right - detail_w - 8.0 * s, bottom: row.bottom };
+                    let title_rect = D2D_RECT_F { left: text_x * s, top: row.top, right: right - detail_w - 8.0 * s, bottom: row.bottom };
                     dc.DrawText(&title, &title_f, &title_rect, if chosen { &white_b } else { &label }, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
                     if !detail.is_empty() {
                         let rect = D2D_RECT_F { left: right - detail_w, top: row.top, right, bottom: row.bottom };
@@ -793,6 +922,89 @@ impl Bar {
             }
             Ok(())
         })?;
+        Ok((resized, missing))
+    }
+
+    /// Show `card` beside the results (None hides it), at least as tall as
+    /// the results. Returns whether the window must change size and the
+    /// pictures still to load.
+    pub fn draw_card(&mut self, card: Option<&Card>) -> Result<(bool, Vec<(Icon, u32)>)> {
+        let mut missing = Vec::new();
+        let want = match card {
+            Some(c) if self.panel_h > 0.0 => self.panel_h.max(CARD_MIN_H).max(card_height(c)),
+            _ => 0.0,
+        };
+        let resized = self.place_card(want)?;
+        let Some(card) = card.filter(|_| want > 0.0) else { return Ok((resized, missing)) };
+        let s = self.scale;
+        let p = self.palette;
+        let Some(fonts) = self.fonts.as_ref() else { return Ok((resized, missing)) };
+        let f = (fonts.card_title.clone(), fonts.card_kind.clone(), fonts.fact_label.clone(), fonts.fact_value.clone(), fonts.mono.clone(), fonts.big.clone());
+        let surface = self.card.surface.clone();
+        let (w, h) = (PREVIEW_W * s, self.card_h * s);
+        let pad = CARD_PAD * s;
+        let dwrite = self.dwrite.clone();
+        paint(&surface, |dc| unsafe {
+            let label = dc.CreateSolidColorBrush(&p.label, None)?;
+            let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
+            let well = dc.CreateSolidColorBrush(&if p.dark { rgba(0.0, 0.0, 0.0, 0.22) } else { rgba(1.0, 1.0, 1.0, 0.5) }, None)?;
+            let mut y = pad;
+            // The picture: a thumbnail, a big icon, a text file's first
+            // lines or the calculator's answer.
+            if let Some(text) = &card.text {
+                let area = D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 180.0 * s };
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: area, radiusX: 12.0 * s, radiusY: 12.0 * s }, &well);
+                dc.PushAxisAlignedClip(&D2D_RECT_F { left: area.left + 10.0 * s, top: area.top + 8.0 * s, right: area.right - 8.0 * s, bottom: area.bottom - 8.0 * s }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let t: Vec<u16> = text.encode_utf16().collect();
+                let layout = dwrite.CreateTextLayout(&t, &f.4, area.right - area.left - 18.0 * s, area.bottom - area.top - 16.0 * s)?;
+                dc.DrawTextLayout(D2D_POINT_2F { x: area.left + 10.0 * s, y: area.top + 8.0 * s }, &layout, &label, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                dc.PopAxisAlignedClip();
+                y = area.bottom + 16.0 * s;
+            } else if let Some(big) = &card.big {
+                let t: Vec<u16> = big.encode_utf16().collect();
+                let rect = D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 120.0 * s };
+                dc.DrawText(&t, &f.5, &rect, &label, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                y = rect.bottom + 8.0 * s;
+            } else if let Some((icon, size)) = &card.image {
+                let px = (size * s).round();
+                let x = ((w - px) / 2.0).round();
+                let dest = D2D_RECT_F { left: x, top: y.round(), right: x + px, bottom: y.round() + px };
+                if let Some(bmp) = self.bitmap(dc, icon, px as u32, &mut missing) {
+                    dc.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+                y = dest.bottom + 16.0 * s;
+            }
+            // The name, up to two lines, and its kind.
+            let t: Vec<u16> = card.title.encode_utf16().collect();
+            let layout = dwrite.CreateTextLayout(&t, &f.0, w - 2.0 * pad, 46.0 * s)?;
+            layout.SetMaxHeight(46.0 * s)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            dc.PushAxisAlignedClip(&D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 46.0 * s }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.DrawTextLayout(D2D_POINT_2F { x: pad, y }, &layout, &label, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            dc.PopAxisAlignedClip();
+            y += m.height.min(46.0 * s) + 2.0 * s;
+            if !card.kind.is_empty() {
+                let t: Vec<u16> = card.kind.encode_utf16().collect();
+                dc.DrawText(&t, &f.1, &D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 20.0 * s }, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                y += 20.0 * s;
+            }
+            // The facts, as in Get Info: labels right-aligned, values after.
+            y += 12.0 * s;
+            let split = pad + FACT_LABEL_W * s;
+            for (k, v) in &card.facts {
+                if y + FACT_H * s > h - pad / 2.0 {
+                    break;
+                }
+                let kt: Vec<u16> = k.encode_utf16().collect();
+                let vt: Vec<u16> = v.encode_utf16().collect();
+                dc.DrawText(&kt, &f.2, &D2D_RECT_F { left: pad, top: y, right: split, bottom: y + FACT_H * s }, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                dc.DrawText(&vt, &f.3, &D2D_RECT_F { left: split + 8.0 * s, top: y, right: w - pad, bottom: y + FACT_H * s }, &label, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                y += FACT_H * s;
+            }
+            Ok(())
+        })?;
+        self.shown_card = Some(card.clone());
         Ok((resized, missing))
     }
 

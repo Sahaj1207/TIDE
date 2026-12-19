@@ -93,8 +93,8 @@ pub struct LensShape {
 struct Constants {
     origin: [f32; 2],
     screen_size: [f32; 2],
-    rects: [[f32; 4]; 2],
-    corners: [[f32; 4]; 2],
+    rects: [[f32; 4]; 3],
+    corners: [[f32; 4]; 3],
     bevel: f32,
     refraction: f32,
     blur_radius: f32,
@@ -545,7 +545,7 @@ impl Lens {
             edge_light: EDGE_LIGHT,
             ..Default::default()
         };
-        for (i, s) in shapes.iter().take(2).enumerate() {
+        for (i, s) in shapes.iter().take(3).enumerate() {
             c.rects[i] = [s.cx, s.cy, s.half_width, s.half_height];
             c.corners[i] = [s.top_radius, s.bottom_radius, s.power, 1.0];
         }

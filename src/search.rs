@@ -28,6 +28,8 @@ pub enum Action {
     Copy(String),
     /// Open this web address.
     Web(String),
+    /// A row of the actions menu.
+    Menu(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -40,7 +42,7 @@ pub struct Hit {
 
 #[derive(Clone, Debug)]
 pub struct Section {
-    pub title: &'static str,
+    pub title: String,
     pub hits: Vec<Hit>,
 }
 
@@ -211,15 +213,15 @@ pub fn search(items: &[Item], usage: &Usage, query: &str, browser: Option<&str>,
     }
 
     if !top.is_empty() {
-        results.sections.push(Section { title: "Top Hit", hits: top });
+        results.sections.push(Section { title: "Top Hit".into(), hits: top });
     }
     for (k, (_, g, hits)) in groups.into_iter().enumerate() {
         if take[k] > 0 {
-            results.sections.push(Section { title: titles[g], hits: hits.into_iter().take(take[k]).collect() });
+            results.sections.push(Section { title: titles[g].into(), hits: hits.into_iter().take(take[k]).collect() });
         }
     }
     results.sections.push(Section {
-        title: "Web",
+        title: "Web".into(),
         hits: vec![Hit {
             title: format!("Search the web for \u{201C}{typed}\u{201D}"),
             detail: String::new(),
@@ -238,7 +240,7 @@ mod tests {
     fn app(name: &str, aliases: &[&str]) -> Item {
         let mut names = vec![Name::new(name)];
         names.extend(aliases.iter().map(|a| Name::new(a)));
-        Item { name: name.into(), kind: Kind::App, target: name.into(), names }
+        Item { name: name.into(), kind: Kind::App, target: name.into(), names, program: None }
     }
 
     fn items() -> Vec<Item> {
@@ -247,7 +249,7 @@ mod tests {
             app("Visual Studio 2022", &["devenv"]),
             app("Calculator", &["WindowsCalculator"]),
             app("Task Manager", &["taskmgr"]),
-            Item { name: "Display".into(), kind: Kind::Setting, target: "ms-settings:display".into(), names: vec![Name::new("Display"), Name::new("screen")] },
+            Item { name: "Display".into(), kind: Kind::Setting, target: "ms-settings:display".into(), names: vec![Name::new("Display"), Name::new("screen")], program: None },
         ]
     }
 
@@ -297,7 +299,7 @@ mod tests {
     fn files_in_their_groups() {
         let files = vec![file("Tax return 2025.pdf", false, false, 0), file("Taxes", true, false, 1), file("Notes.txt", false, true, 2)];
         let r = search(&items(), &Usage::default(), "tax", None, &files, true);
-        let titles: Vec<&str> = r.sections.iter().map(|s| s.title).collect();
+        let titles: Vec<&str> = r.sections.iter().map(|s| s.title.as_str()).collect();
         // The folder's name is the shorter, closer match: it's the Top Hit.
         assert_eq!(titles, ["Top Hit", "Documents", "Web"]);
         assert_eq!(top(&r), "Taxes");

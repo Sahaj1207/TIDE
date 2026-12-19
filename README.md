@@ -23,6 +23,15 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   after typing something comes first the next time you type it.
 - Up/Down choose (Ctrl+Up/Down jump between groups), Enter opens,
   Ctrl+Enter shows a file in Explorer; hovering and clicking work too.
+- Quick Look (Ctrl+Y, as Cmd+Y): a glass card beside the results about
+  the chosen one. Files show a thumbnail or a text file's first lines,
+  their kind, size, dates and folder; apps their size, folder and when
+  they were last opened; sums the answer, big. It stays on until turned off.
+- Actions (Ctrl+K): what can be done with the chosen result, each with
+  its shortcut: Open, Run as Administrator (Ctrl+Shift+Enter), Show in
+  Explorer (Ctrl+Enter), Open With, Copy the file (Ctrl+C), Copy Path
+  (Ctrl+Shift+C), Properties (Alt+Enter), Open in Terminal, Uninstall,
+  Copy Answer, Open Calculator. Esc goes back to the results.
 - The field edits like a Mac text field: word moves and deletes with Ctrl,
   Shift to select, double-click a word, Ctrl+Z/Ctrl+Shift+Z in typing runs,
   cut/copy/paste, emoji kept whole, input methods placed at the caret.
@@ -58,6 +67,8 @@ Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 - `src/text.rs`: the text field's editing (unit-tested)
 - `src/index.rs`: the Apps folder, Settings pages, icons, what was opened
 - `src/files.rs`: files and folders from the Windows Search index
+- `src/preview.rs`: Quick Look's facts about a file, read off the window's thread
+- `src/actions.rs`: what Ctrl+K offers for each kind of result
 - `src/rank.rs`: how well a name matches (unit-tested)
 - `src/search.rs`: grouped results (unit-tested)
 - `src/calc.rs`: the calculator answer (unit-tested)

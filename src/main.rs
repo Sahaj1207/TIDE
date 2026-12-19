@@ -12,7 +12,7 @@
 //!   tide --type "text"   type into the bar (for tests: no real keyboard)
 //!   tide --key NAME      press a key in the bar: esc, enter, left, right,
 //!                        up, down, home, end, back, del, selectall,
-//!                        wordleft, undo
+//!                        wordleft, undo, quicklook, actions, reveal
 //! Starting options:
 //!   --stage              draw over a stand-in desktop (glass visible in screenshots)
 //!   --bench N            open and close N times, then log the timings
@@ -21,12 +21,14 @@
 
 #![windows_subsystem = "windows"]
 
+mod actions;
 mod bar;
 mod calc;
 mod files;
 mod index;
 mod lens;
 mod log;
+mod preview;
 mod rank;
 mod search;
 mod stage;
@@ -65,6 +67,13 @@ const WM_INDEX: u32 = WM_APP + 9;
 const WM_ICON: u32 = WM_APP + 10;
 /// Files found: lparam = Box<files::Found>.
 const WM_FILES: u32 = WM_APP + 11;
+/// A file's facts for the preview card arrived (`Box<preview::Preview>`).
+const WM_PREVIEW: u32 = WM_APP + 12;
+/// Clipboard formats for copying a file itself.
+const CF_HDROP: u32 = 15;
+/// The preview card's picture, logical px.
+const CARD_IMAGE: f32 = 128.0;
+const CARD_ICON: f32 = 96.0;
 /// Apps installed since are found when the bar opens after this long.
 const REINDEX_AFTER_S: u64 = 5 * 60;
 const HOTKEY: i32 = 1;
@@ -138,7 +147,14 @@ struct App {
     searched: Option<String>,
     selected: usize,
     /// Icons asked for and not yet back.
-    asked: std::collections::HashSet<index::Icon>,
+    asked: std::collections::HashSet<(index::Icon, u32)>,
+    /// Quick Look: the preview card beside the results (Ctrl+Y).
+    quick_look: bool,
+    preview: preview::Loader,
+    /// The chosen file's facts, once read.
+    facts: Option<preview::Preview>,
+    /// The actions menu (Ctrl+K): what it offers and which is chosen.
+    menu: Option<(Vec<actions::Action>, usize)>,
     /// The pointer's last position on screen, so a list appearing or
     /// changing under a still pointer doesn't move the selection.
     mouse_at: POINT,
@@ -246,6 +262,10 @@ impl App {
             let r = 26.0 * self.scale;
             shapes.push(lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: r, bottom_radius: r, power: 2.0 });
         }
+        if let Some((x, y, w, h)) = self.bar.card_rect() {
+            let r = 26.0 * self.scale;
+            shapes.push(lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: r, bottom_radius: r, power: 2.0 });
+        }
         shapes
     }
 
@@ -269,6 +289,7 @@ impl App {
             }
             self.results = self.find(&query);
             self.selected = 0;
+            self.menu = None;
             self.mouse_at = cursor();
             self.searched = Some(query);
             let ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -308,21 +329,191 @@ impl App {
         }
     }
 
+    /// Draw the results (or the actions menu) and the preview card; the
+    /// window follows their size.
     fn draw_results(&mut self) {
-        match self.bar.draw_results(&self.results, self.selected) {
-            Ok((resized, missing)) => {
-                let size = (self.bar.scale() * bar::ICON).round() as u32;
-                for icon in missing {
-                    if self.asked.insert(icon.clone()) {
-                        self.worker.icon(icon, size);
-                    }
-                }
-                if resized {
-                    self.fit_window();
-                }
+        let mut resized = false;
+        let mut missing = Vec::new();
+        let drawn = match &self.menu {
+            Some((list, chosen)) => self.bar.draw_results(&menu_results(list), *chosen),
+            None => self.bar.draw_results(&self.results, self.selected),
+        };
+        match drawn {
+            Ok((r, m)) => {
+                resized |= r;
+                missing.extend(m);
             }
             Err(e) => elog!("results draw failed: {}", e.message()),
         }
+        let card = self.card();
+        match self.bar.draw_card(card.as_ref()) {
+            Ok((r, m)) => {
+                resized |= r;
+                missing.extend(m);
+            }
+            Err(e) => elog!("card draw failed: {}", e.message()),
+        }
+        for (icon, size) in missing {
+            if self.asked.insert((icon.clone(), size)) {
+                self.worker.icon(icon, size);
+            }
+        }
+        if resized {
+            self.fit_window();
+        }
+    }
+
+    /// What the actions are about: the chosen result.
+    fn subject(&self) -> Option<Subject> {
+        let hit = self.results.hit(self.selected)?;
+        Some(match &hit.action {
+            search::Action::Open(i) => {
+                let item = self.items.get(*i)?;
+                match item.kind {
+                    index::Kind::App => Subject::App(item.target.clone(), item.program.clone(), item.target.contains('!')),
+                    index::Kind::Setting => Subject::Setting,
+                }
+            }
+            search::Action::File(p) => Subject::File(p.clone(), std::path::Path::new(p).is_dir()),
+            search::Action::Copy(answer) => Subject::Sum(answer.clone(), self.field.string().trim().to_string()),
+            search::Action::Web(url) => Subject::Web(url.clone()),
+            search::Action::Menu(_) => return None,
+        })
+    }
+
+    /// The preview card for the chosen result, when Quick Look is on.
+    fn card(&mut self) -> Option<bar::Card> {
+        if !self.quick_look || self.results.is_empty() {
+            return None;
+        }
+        let hit = self.results.hit(self.selected)?.clone();
+        let mut card = bar::Card { title: hit.title.clone(), ..Default::default() };
+        match &hit.action {
+            search::Action::File(path) => {
+                let folder = std::path::Path::new(path).is_dir();
+                match self.facts.as_ref().filter(|f| &f.path == path) {
+                    Some(f) => {
+                        card.kind = f.kind.clone();
+                        card.facts = f.facts.clone();
+                        card.text = f.text.clone();
+                    }
+                    None => {
+                        self.preview.request(path, folder);
+                        card.kind = String::new();
+                    }
+                }
+                if card.text.is_none() {
+                    card.image = Some((index::Icon::File(path.clone()), CARD_IMAGE));
+                }
+            }
+            search::Action::Open(i) => {
+                let item = self.items.get(*i)?.clone();
+                card.image = Some((item.icon(), CARD_ICON));
+                match item.kind {
+                    index::Kind::App => {
+                        card.kind = "Application".into();
+                        if let Some(p) = &item.program {
+                            if let Ok(m) = std::fs::metadata(p) {
+                                card.facts.push(("Size".into(), preview::size_text(m.len())));
+                            }
+                            card.facts.push(("Where".into(), p.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default()));
+                        } else if item.target.contains('!') {
+                            card.facts.push(("From".into(), "Microsoft Store".into()));
+                        }
+                    }
+                    index::Kind::Setting => {
+                        card.kind = "Settings".into();
+                        card.facts.push(("Opens".into(), item.target.clone()));
+                    }
+                }
+                if let Some((times, at)) = self.usage.opened(&item.key()) {
+                    card.facts.push(("Last opened".into(), preview::ago(at)));
+                    card.facts.push(("Opened".into(), if times == 1 { "Once".into() } else { format!("{times} times") }));
+                }
+            }
+            search::Action::Copy(answer) => {
+                card.title = self.field.string().trim().to_string();
+                card.kind = "Calculator".into();
+                card.big = Some(format!("= {answer}"));
+                card.facts.push(("Enter".into(), "Copies the answer".into()));
+            }
+            search::Action::Web(_) => {
+                card.title = self.field.string().trim().to_string();
+                card.kind = "Web search".into();
+                card.image = hit.icon.clone().map(|i| (i, CARD_ICON));
+                card.facts.push(("Enter".into(), "Opens your browser".into()));
+            }
+            search::Action::Menu(_) => return None,
+        }
+        Some(card)
+    }
+
+    /// A file's facts arrived from the preview reader.
+    fn facts_read(&mut self, facts: preview::Preview) {
+        self.facts = Some(facts);
+        if self.state == State::Shown && self.quick_look {
+            self.draw_results();
+        }
+    }
+
+    /// Ctrl+Y: Quick Look on or off, remembered between openings.
+    fn toggle_quick_look(&mut self) {
+        self.quick_look = !self.quick_look;
+        info!("quick look {}", if self.quick_look { "on" } else { "off" });
+        self.draw_results();
+    }
+
+    /// Ctrl+K: the actions for the chosen result, or back to the results.
+    fn toggle_menu(&mut self) {
+        if self.menu.take().is_none() {
+            let Some(subject) = self.subject() else { return };
+            self.menu = Some((actions::for_subject(&subject.borrow()), 0));
+        }
+        self.draw_results();
+    }
+
+    /// Do an action. Returns whether the bar should close and, if so,
+    /// whether focus goes back to where it was.
+    fn act(&mut self, act: actions::Act) -> Option<bool> {
+        use actions::Act;
+        match act {
+            Act::Open => return self.open_selected(),
+            Act::RunAsAdmin(target) => {
+                info!("open as administrator");
+                launch_verb("runas", format!("shell:AppsFolder\\{target}"), String::new());
+            }
+            Act::Reveal(path) => {
+                info!("show in explorer");
+                launch_with("explorer.exe".to_string(), format!("/select,\"{path}\""));
+            }
+            Act::OpenWith(path) => {
+                launch_with("rundll32.exe".to_string(), format!("shell32.dll,OpenAs_RunDLL {path}"));
+            }
+            Act::CopyFile(path) => {
+                set_clipboard_file(self.hwnd, &path);
+                info!("copied a file");
+                return Some(true);
+            }
+            Act::CopyText(text) => {
+                set_clipboard(self.hwnd, &text);
+                info!("copied text");
+                return Some(true);
+            }
+            Act::Properties(path) => unsafe {
+                let _ = windows::Win32::UI::Shell::SHObjectProperties(self.hwnd, windows::Win32::UI::Shell::SHOP_FILEPATH, &HSTRING::from(path.as_str()), PCWSTR::null());
+            },
+            Act::Terminal(path) => launch_with("wt.exe".to_string(), format!("-d \"{path}\"")),
+            Act::Uninstall => launch("ms-settings:appsfeatures".to_string()),
+            Act::Calculator => launch(format!("shell:AppsFolder\\{}", index::CALCULATOR_APP)),
+        }
+        Some(false)
+    }
+
+    /// A shortcut that does an action straight away ("Ctrl+Enter" ...).
+    fn shortcut(&mut self, keys: &str) -> Option<Option<bool>> {
+        let subject = self.subject()?;
+        let act = actions::for_keys(&subject.borrow(), keys)?;
+        Some(self.act(act))
     }
 
     /// Size the window to the bar and panel, keeping its top-left.
@@ -341,6 +532,13 @@ impl App {
     }
 
     fn select(&mut self, i: usize) {
+        if let Some((list, chosen)) = self.menu.as_mut() {
+            if i != *chosen && i < list.len() {
+                *chosen = i;
+                self.draw_results();
+            }
+            return;
+        }
         if i != self.selected && i < self.results.len() {
             self.selected = i;
             self.draw_results();
@@ -349,6 +547,11 @@ impl App {
 
     /// Up or down a row, or with Ctrl a group, as Cmd+arrows on a Mac.
     fn step(&mut self, down: bool, by_group: bool) {
+        if let Some((list, chosen)) = &self.menu {
+            let to = if down { (*chosen + 1).min(list.len().saturating_sub(1)) } else { chosen.saturating_sub(1) };
+            self.select(to);
+            return;
+        }
         let n = self.results.len();
         if n == 0 {
             return;
@@ -405,15 +608,10 @@ impl App {
                 launch(url);
                 Some(false)
             }
+            search::Action::Menu(_) => None,
         }
     }
 
-    /// Show the chosen file in Explorer, as Cmd+Return shows it in Finder.
-    fn reveal_selected(&mut self) -> bool {
-        let Some(search::Action::File(path)) = self.results.hit(self.selected).map(|h| h.action.clone()) else { return false };
-        launch_with("explorer.exe".to_string(), format!("/select,\"{path}\""));
-        true
-    }
 
     /// Mac glass for both pieces, each from its own brush.
     fn use_lens_brushes(&mut self) {
@@ -422,8 +620,9 @@ impl App {
         let s = self.scale;
         let (px, py) = (bar::MARGIN * s, (bar::MARGIN + bar::BAR_H + 8.0) * s);
         let c = self.bar.compositor();
-        if let (Ok(a), Ok(b)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py)) {
-            let _ = self.bar.set_glass(Some((a, b)));
+        let cx = (bar::MARGIN + bar::BAR_W + 8.0) * s;
+        if let (Ok(a), Ok(b), Ok(d)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py), lens.brush_at(c, cx, py)) {
+            let _ = self.bar.set_glass(Some([a, b, d]));
         }
     }
 
@@ -481,6 +680,7 @@ impl App {
         // Like Spotlight: the last search comes back, selected, with its results.
         self.field.select_all();
         self.selected = 0;
+        self.menu = None;
         self.mouse_at = cursor();
         self.redraw();
         let (w, h) = self.bar.window_size(scale);
@@ -582,6 +782,9 @@ impl App {
     fn key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<bool> {
         let f = &mut self.field;
         match vk {
+            VK_ESCAPE if self.menu.is_some() => {
+                self.menu = None;
+            }
             VK_ESCAPE => {
                 // Esc clears the search first, then closes, as in Spotlight.
                 if f.is_empty() {
@@ -614,8 +817,15 @@ impl App {
                 }
             }
             _ if ctrl => match vk.0 as u8 {
+                b'K' => {
+                    self.toggle_menu();
+                    return Some(false);
+                }
+                b'Y' if !shift && !self.results.is_empty() => {
+                    self.toggle_quick_look();
+                    return Some(false);
+                }
                 b'A' => f.select_all(),
-                b'C' => self.copy(),
                 b'X' => {
                     if let Some(s) = f.cut() {
                         set_clipboard(self.hwnd, &s);
@@ -635,6 +845,7 @@ impl App {
                 b'Y' => {
                     f.redo();
                 }
+                b'C' => self.copy(),
                 _ => return None,
             },
             _ => return None,
@@ -710,6 +921,65 @@ fn set_clipboard(hwnd: HWND, s: &str) {
     }
 }
 
+/// Put a file itself on the clipboard, to paste in Explorer or a chat.
+fn set_clipboard_file(hwnd: HWND, path: &str) {
+    // DROPFILES (20 bytes, wide names) then the path, double-terminated.
+    let units: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+    let mut bytes = Vec::with_capacity(20 + units.len() * 2);
+    for v in [20u32, 0, 0, 0, 1] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for u in &units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    unsafe {
+        if !OpenClipboard(hwnd).as_bool() {
+            return;
+        }
+        EmptyClipboard();
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+            let p = GlobalLock(mem) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                GlobalUnlock(mem);
+                let _ = SetClipboardData(CF_HDROP, HANDLE(mem.0));
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+/// The actions menu as rows: no icons, each with its shortcut.
+fn menu_results(list: &[actions::Action]) -> search::Results {
+    let hits = list
+        .iter()
+        .enumerate()
+        .map(|(i, a)| search::Hit { title: a.title.to_string(), detail: a.keys.to_string(), icon: None, action: search::Action::Menu(i) })
+        .collect();
+    search::Results { sections: vec![search::Section { title: "Actions".into(), hits }] }
+}
+
+/// An owned subject for the actions (see actions::Subject).
+enum Subject {
+    File(String, bool),
+    App(String, Option<String>, bool),
+    Setting,
+    Sum(String, String),
+    Web(String),
+}
+
+impl Subject {
+    fn borrow(&self) -> actions::Subject<'_> {
+        match self {
+            Subject::File(p, folder) => actions::Subject::File { path: p, folder: *folder },
+            Subject::App(t, p, store) => actions::Subject::App { target: t, program: p.as_deref(), store: *store },
+            Subject::Setting => actions::Subject::Setting,
+            Subject::Sum(a, t) => actions::Subject::Sum { answer: a, typed: t },
+            Subject::Web(u) => actions::Subject::Web { url: u },
+        }
+    }
+}
+
 fn get_clipboard(hwnd: HWND) -> Option<String> {
     unsafe {
         if !OpenClipboard(hwnd).as_bool() {
@@ -742,6 +1012,10 @@ fn launch(target: String) {
 }
 
 fn launch_with(target: String, params: String) {
+    launch_verb("open", target, params);
+}
+
+fn launch_verb(verb: &'static str, target: String, params: String) {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -749,7 +1023,7 @@ fn launch_with(target: String, params: String) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let p = HSTRING::from(params.as_str());
         let params = if params.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) };
-        let r = windows::Win32::UI::Shell::ShellExecuteW(HWND(0), w!("open"), &HSTRING::from(target.as_str()), params, PCWSTR::null(), SW_SHOWNORMAL);
+        let r = windows::Win32::UI::Shell::ShellExecuteW(HWND(0), &HSTRING::from(verb), &HSTRING::from(target.as_str()), params, PCWSTR::null(), SW_SHOWNORMAL);
         if r.0 <= 32 {
             elog!("couldn't open {target} ({})", r.0);
         }
@@ -818,13 +1092,38 @@ fn modifiers() -> (bool, bool) {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
 }
 
-fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
-    if vk == VK_RETURN && ctrl {
-        // Ctrl+Enter shows a file in Explorer.
-        if with_app(|app| app.reveal_selected()) == Some(true) {
-            close(hwnd, false);
+fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+    // In the actions menu, Enter does the chosen action.
+    if vk == VK_RETURN && !ctrl && !alt {
+        let chosen = with_app(|app| app.menu.as_ref().and_then(|(l, i)| l.get(*i).map(|a| a.act.clone()))).flatten();
+        if let Some(act) = chosen {
+            match with_app(|app| app.act(act)).flatten() {
+                Some(restore) => close(hwnd, restore),
+                None => {}
+            }
+            return true;
         }
-        return true;
+    }
+    // Shortcuts that do an action straight away, as listed in the menu.
+    let keys = match (vk, ctrl, shift, alt) {
+        (VK_RETURN, true, false, false) => Some("Ctrl+Enter"),
+        (VK_RETURN, true, true, false) => Some("Ctrl+Shift+Enter"),
+        (VK_RETURN, false, false, true) => Some("Alt+Enter"),
+        (v, true, true, false) if v.0 == b'C' as u16 => Some("Ctrl+Shift+C"),
+        // Ctrl+C copies the chosen file, unless text is selected to copy.
+        (v, true, false, false) if v.0 == b'C' as u16 && with_app(|a| !a.field.has_selection()).unwrap_or(false) => Some("Ctrl+C"),
+        _ => None,
+    };
+    if let Some(keys) = keys {
+        match with_app(|app| app.shortcut(keys)).flatten() {
+            Some(Some(restore)) => {
+                close(hwnd, restore);
+                return true;
+            }
+            Some(None) => return true,
+            None if vk == VK_RETURN => return true,
+            None => {}
+        }
     }
     if vk == VK_RETURN {
         // Open the chosen result; focus goes back only if nothing opened.
@@ -930,13 +1229,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let (ctrl, shift) = modifiers();
-            if handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), ctrl, shift) {
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            if handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), ctrl, shift, alt) {
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TEST_KEY => {
-            handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), lparam.0 & 1 != 0, lparam.0 & 2 != 0);
+            handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), lparam.0 & 1 != 0, lparam.0 & 2 != 0, lparam.0 & 4 != 0);
             LRESULT(0)
         }
         WM_CHAR => {
@@ -1042,6 +1342,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             LRESULT(0)
         }
+        WM_PREVIEW => {
+            let facts = *Box::from_raw(lparam.0 as *mut preview::Preview);
+            with_app(|app| app.facts_read(facts));
+            LRESULT(0)
+        }
         WM_FILES => {
             let found = *Box::from_raw(lparam.0 as *mut files::Found);
             with_app(|app| app.files_found(found));
@@ -1050,7 +1355,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_ICON => {
             let pixels = *Box::from_raw(lparam.0 as *mut index::Pixels);
             with_app(|app| {
-                app.asked.remove(&pixels.icon);
+                app.asked.remove(&(pixels.icon.clone(), pixels.size));
                 app.bar.add_icon(pixels);
                 if app.state == State::Shown {
                     app.draw_results();
@@ -1199,6 +1504,9 @@ fn send_to_running(args: &[String]) -> bool {
                 "wordleft" => (VK_LEFT, 1),
                 "selectwordleft" => (VK_LEFT, 3),
                 "undo" => (VIRTUAL_KEY(b'Z' as u16), 1),
+                "quicklook" => (VIRTUAL_KEY(b'Y' as u16), 1),
+                "actions" => (VIRTUAL_KEY(b'K' as u16), 1),
+                "reveal" => (VK_RETURN, 1),
                 _ => return true,
             };
             PostMessageW(hwnd, WM_TEST_KEY, WPARAM(vk.0 as usize), LPARAM(mods));
@@ -1299,6 +1607,10 @@ fn main() -> windows::core::Result<()> {
             searched: None,
             selected: 0,
             asked: Default::default(),
+            quick_look: false,
+            preview: preview::Loader::start(hwnd, WM_PREVIEW),
+            facts: None,
+            menu: None,
             mouse_at: cursor(),
             pressed_row: None,
         };

@@ -33,6 +33,8 @@ pub struct Item {
     /// The name, then other words it answers to (the program's file name,
     /// the package name, synonyms).
     pub names: Vec<Name>,
+    /// A desktop app's program, when its Start shortcut says.
+    pub program: Option<String>,
 }
 
 impl Item {
@@ -227,10 +229,11 @@ fn apps() -> Vec<Item> {
                 names.extend(aliases(&target).iter().map(|a| Name::new(a)));
                 // A Start shortcut's program ("Code" for Visual Studio Code,
                 // whose id doesn't say so).
-                if let Some(program) = link_target(item) {
-                    names.extend(aliases(&program).iter().map(|a| Name::new(a)));
+                let program = link_target(item);
+                if let Some(p) = &program {
+                    names.extend(aliases(p).iter().map(|a| Name::new(a)));
                 }
-                items.push(Item { name, kind: Kind::App, target, names });
+                items.push(Item { name, kind: Kind::App, target, names, program });
             }
         }
     }
@@ -296,7 +299,7 @@ fn settings() -> Vec<Item> {
         .map(|(name, page, words)| {
             let mut names = vec![Name::new(name)];
             names.extend(words.split(' ').map(Name::new));
-            Item { name: name.to_string(), kind: Kind::Setting, target: format!("ms-settings:{page}"), names }
+            Item { name: name.to_string(), kind: Kind::Setting, target: format!("ms-settings:{page}"), names, program: None }
         })
         .collect()
 }
@@ -458,6 +461,11 @@ impl Usage {
             *self.queries.entry((q, key.to_string())).or_insert(0) += 1;
         }
         self.dirty = true;
+    }
+
+    /// When `key` was last opened (unix seconds) and how often.
+    pub fn opened(&self, key: &str) -> Option<(u32, u64)> {
+        self.opened.get(key).copied()
     }
 
     /// Extra score from use: often and lately opened things rise within
