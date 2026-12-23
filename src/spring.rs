@@ -9,6 +9,8 @@ pub struct Spring {
     pub target: f32,
     stiffness: f32,
     friction: f32,
+    /// How near counts as there (distance, speed): px, unless `fine`.
+    near: (f32, f32),
 }
 
 /// The longest step taken at once; frames are split into these.
@@ -17,7 +19,13 @@ const STEP: f32 = 1.0 / 240.0;
 impl Spring {
     pub fn new(response: f32, damping: f32) -> Spring {
         let omega = std::f32::consts::TAU / response;
-        Spring { value: 0.0, velocity: 0.0, target: 0.0, stiffness: omega * omega, friction: 2.0 * damping * omega }
+        Spring { value: 0.0, velocity: 0.0, target: 0.0, stiffness: omega * omega, friction: 2.0 * damping * omega, near: (0.05, 0.5) }
+    }
+
+    /// For values that run from 0 to 1 rather than over px.
+    pub fn fine(mut self) -> Spring {
+        self.near = (0.001, 0.01);
+        self
     }
 
     /// A different feel from here on, keeping where it is and its speed.
@@ -42,7 +50,7 @@ impl Spring {
     }
 
     pub fn moving(&self) -> bool {
-        (self.value - self.target).abs() > 0.05 || self.velocity.abs() > 0.5
+        (self.value - self.target).abs() > self.near.0 || self.velocity.abs() > self.near.1
     }
 
     /// Move on by `dt` seconds. Settles exactly on the target.

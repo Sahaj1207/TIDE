@@ -16,7 +16,13 @@
 //!   tide --dock-hover N  put a pretend pointer over the Dock's tile N (2.5:
 //!                        between the third and fourth); --dock-leave takes
 //!                        it away; --dock-bounce N, --dock-attention N and
-//!                        --dock-press N (-1 lets go) show those, for tests
+//!                        --dock-press N (-1 lets go) show those, for tests;
+//!                        --dock-menu N opens its menu (-1: the Dock's own),
+//!                        --dock-settings the settings, --dock-show N slides
+//!                        a hidden Dock in; --dock-lift N, --dock-carry N,
+//!                        --dock-away and --dock-drop drag an icon
+//!   tide --set NAME V    change a setting: size, peak (numbers), magnify,
+//!                        autohide, intoicon, menubar (on or off)
 //! Starting options:
 //!   --stage              draw over a stand-in desktop (glass visible in screenshots)
 //!   --bench N            open and close N times, then log the timings
@@ -33,10 +39,16 @@ mod bar;
 mod calc;
 mod dock;
 mod dockwin;
+mod drag;
 mod files;
 mod index;
+mod kit;
 mod lens;
 mod log;
+mod login;
+mod menu;
+mod menubar;
+mod prefs;
 mod preview;
 mod rank;
 mod search;
@@ -228,6 +240,13 @@ fn ui_settings() -> (windows::UI::Color, bool) {
             (accent, motion)
         }
         Err(_) => (fallback, true),
+    }
+}
+
+/// Quit TIDE.
+fn quit() {
+    if let Some(hwnd) = with_app(|app| app.hwnd) {
+        post(hwnd, WM_QUIT_TIDE);
     }
 }
 
@@ -1336,7 +1355,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_ACCESS => {
             with_app(|app| {
                 if lens::available() && app.stage.is_none() {
-                    dockwin::glass_allowed(&app.device);
+                    dockwin::glass_allowed();
+                    menu::glass_allowed();
                 }
                 if lens::available() && app.stage.is_none() && app.lens.is_none() {
                     if lens::exclude_from_capture(&[app.hwnd], true) {
@@ -1518,6 +1538,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if app.stage.is_none() {
                     let _ = app.bar.set_palette(palette(None));
                     dockwin::set_palette(palette(None));
+                    menu::set_palette(palette(None));
                     if app.state == State::Shown {
                         app.redraw();
                     }
@@ -1615,6 +1636,13 @@ fn dock_test(args: &[String]) -> Option<(usize, f32)> {
             "--dock-bounce" => 3,
             "--dock-press" => 4,
             "--dock-attention" => 5,
+            "--dock-show" => 6,
+            "--dock-menu" => 7,
+            "--dock-lift" => 8,
+            "--dock-carry" => 9,
+            "--dock-away" => 10,
+            "--dock-drop" => 11,
+            "--dock-settings" => 12,
             _ => continue,
         };
         return Some((what, num(i)));
@@ -1655,6 +1683,17 @@ fn send_to_running(args: &[String]) -> bool {
             let dock = FindWindowW(dockwin::CLASS, None);
             if dock.0 != 0 {
                 PostMessageW(dock, dockwin::WM_DOCK_TEST, WPARAM(what), LPARAM((n * 100.0).round() as isize));
+            }
+        } else if let Some(name) = arg("--set") {
+            let value = args.iter().position(|a| a == "--set").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
+            let number = match value.as_str() {
+                "on" => Some(1.0),
+                "off" => Some(0.0),
+                v => v.parse::<f32>().ok(),
+            };
+            let dock = FindWindowW(dockwin::CLASS, None);
+            if let (Some(i), Some(v), true) = (dockwin::SETTINGS.iter().position(|s| *s == name), number, dock.0 != 0) {
+                PostMessageW(dock, dockwin::WM_DOCK_SET, WPARAM(i), LPARAM((v * 100.0).round() as isize));
             }
         } else if let Some(name) = arg("--key") {
             let (vk, mods) = match name.as_str() {
@@ -1746,13 +1785,12 @@ fn main() -> windows::core::Result<()> {
         }
 
         let dock_palette = palette(stage_mode.then_some(light));
-        let dock_stage = stage.as_ref().map(|st| dockwin::StageView {
+        let dock_stage = stage.as_ref().map(|st| std::rc::Rc::new(dockwin::StageView {
             area: RECT { left: st.origin.0, top: st.origin.1, right: st.origin.0 + st.width as i32, bottom: st.origin.1 + st.height as i32 },
             pixels: st.pixels.clone(),
             width: st.width,
             height: st.height,
-            scale,
-        });
+        }));
         let dock_device = device.clone();
         let app = App {
             hwnd,
@@ -1799,7 +1837,11 @@ fn main() -> windows::core::Result<()> {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         if bench.is_none() && !args.iter().any(|a| a == "--no-dock") {
             let t = Instant::now();
-            match dockwin::start(&dock_device, dock_palette, dock_stage) {
+            let started = kit::Kit::new(&dock_device).and_then(|kit| {
+                menu::start(&kit, dock_palette, dock_stage.clone())?;
+                dockwin::start(&kit, dock_palette, dock_stage)
+            });
+            match started {
                 Ok(()) => info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb()),
                 Err(e) => elog!("dock failed to start: {}", e.message()),
             }

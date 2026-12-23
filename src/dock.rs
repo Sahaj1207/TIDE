@@ -5,88 +5,118 @@
 //! the glass widens to make room (the icon under the pointer stays under
 //! it); the app's name shows above the icon pointed at; a dot under an icon
 //! means the app is open; an app's icon bounces while it starts, and when
-//! it wants attention. Icons that come and go make and close their room
-//! smoothly.
+//! it wants attention. Icons that come, go or change places move smoothly.
+//! The whole Dock can slide off the bottom of the screen and back.
 //!
 //! Every icon is its own visual drawn once (at rest size and at full
 //! magnification), so motion only moves and sizes visuals: nothing is
 //! redrawn while the pointer moves.
 //!
-//! Sizes are logical px (Apple's points), times the display scale.
+//! The proportions, the magnification curve and the slide's timing were
+//! measured from a recording of a MacBook (docs/mac-dock-research.md).
+//! Sizes are Mac points, times the display scale.
 
 use crate::bar::Palette;
 use crate::index::{Icon, Pixels};
+use crate::kit::{ease_in_out, paint, rgba, timespan, Kit};
 use crate::spring::Spring;
 use std::collections::HashMap;
 use windows::core::{w, ComInterface, Result, HSTRING};
-use windows::Foundation::Numerics::{Matrix3x2, Vector2, Vector3};
-use windows::Foundation::Size;
-use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 
-/// An icon's square at rest: a Mac's Dock at its default size (64 pt; a
-/// 125% Windows screen is about as many points wide as a MacBook Air's).
-/// As on Apple's icon grid (824 of 1024), the picture itself takes the
-/// middle `BODY` of it, whatever margin Windows drew it with, so every
-/// icon looks one size.
-pub const ICON: f32 = 64.0;
-const BODY: f32 = 0.82;
-/// The room each icon takes along the Dock: as on a Mac, the squares sit
-/// edge to edge, and the gaps are their margins (a fifth of an icon).
-const TILE: f32 = 64.0;
-/// From the glass's ends to the first and last tiles: with the icon's own
-/// margin, the same space as above the icons.
-const PAD_X: f32 = 4.0;
-pub const DOCK_H: f32 = 76.0;
-/// The icons' squares' top, down from the glass's top.
-const ICON_TOP: f32 = 4.0;
-/// macOS 26's Dock: a round slab, not a pill.
-const RADIUS: f32 = 26.0;
-/// The divider between the apps and the Recycle Bin.
-const DIVIDER_W: f32 = 16.0;
-/// The pointed-at icon's size, times its rest size.
-pub const MAGNIFY: f32 = 1.5;
-/// How many tiles to each side the growing reaches.
-const REACH: f32 = 2.6;
-/// The room above the glass: grown icons, bounces and the name.
-pub const HEADROOM: f32 = 124.0;
+/// Apple's icon grid: the rounded square is 824 of the picture's 1024.
+/// Every icon's drawn part fills that, whatever margin Windows drew it
+/// with, so all look one size.
+const BODY: f32 = 824.0 / 1024.0;
+/// How many icons to each side the growing reaches.
+const REACH: f32 = 3.5;
 /// Under the glass, to the bottom of the screen (it floats, as macOS 26's).
 pub const BOTTOM_GAP: f32 = 4.0;
-/// What a launch bounce rises (Apple's is about half an icon) and lasts.
-const BOUNCE_H: f32 = 30.0;
+/// The window: tall enough for the biggest Dock with its icons fully grown
+/// and a name above, so changing the size never resizes it.
+pub const WINDOW_H: f32 = 320.0;
+/// What a launch bounce rises, of an icon's size, and how long it lasts.
+const BOUNCE_H: f32 = 0.47;
 const BOUNCE_S: f32 = 0.62;
 /// An app asking for attention jumps higher, three times.
-const ATTENTION_H: f32 = 44.0;
+const ATTENTION_H: f32 = 0.7;
 const ATTENTION_BOUNCES: u32 = 3;
 /// Launch bounces stop after this long whatever happens.
 const BOUNCE_LIMIT_S: f32 = 15.0;
-/// The name above an icon.
-const LABEL_H: f32 = 24.0;
-const LABEL_PAD: f32 = 10.0;
-const LABEL_GAP: f32 = 6.0;
+/// The name above an icon: a capsule with a tail pointing at it.
+const LABEL_H: f32 = 23.0;
+const LABEL_PAD: f32 = 12.0;
 const LABEL_SIZE: f32 = 13.0;
-const LABEL_RADIUS: f32 = 7.0;
-/// The dot under an open app, and its centre's height above the glass's
-/// bottom: in the room under the icon, not on the edge.
-const DOT: f32 = 4.0;
-const DOT_Y: f32 = 6.0;
+const TAIL_H: f32 = 7.0;
+const TAIL_W: f32 = 9.0;
+/// The tail's tip: above the grown icon, and above the glass at least.
+const TIP_OVER_ICON: f32 = 17.0;
+const TIP_OVER_GLASS: f32 = 13.0;
+/// The name goes away over this long.
+const LABEL_FADE_S: f32 = 0.12;
+/// Sliding off the screen or back, start to end.
+const SLIDE_S: f32 = 0.22;
+/// The most of the screen's width the Dock takes; more apps shrink it.
+const WIDEST: f32 = 0.97;
 
 const AMOUNT: (f32, f32) = (0.2, 1.0);
 const PRESENCE: (f32, f32) = (0.35, 1.0);
+const SHIFT: (f32, f32) = (0.32, 1.0);
+
+/// The Dock's measures for a chosen icon size. On the measured Mac: 68.5
+/// from icon to icon, 83 tall, 15-16 around the icons on every side, and 30
+/// more where a divider stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    /// An icon's square.
+    pub icon: f32,
+    /// From one icon's centre to the next.
+    pub pitch: f32,
+    /// From the glass's ends to the first and last icons' room.
+    pub pad_x: f32,
+    /// From the glass's top to the icons' squares.
+    pub top: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub divider: f32,
+    /// The pointed-at icon's size, times its rest size.
+    pub peak: f32,
+    /// The dot under an open app, and its centre above the glass's bottom.
+    dot: f32,
+    dot_y: f32,
+}
+
+impl Metrics {
+    pub fn new(size: f32, peak: f32) -> Metrics {
+        let k = size / 64.0;
+        Metrics {
+            icon: size,
+            pitch: 68.5 * k,
+            pad_x: 7.25 * k,
+            top: 9.5 * k,
+            height: 83.0 * k,
+            radius: 26.0 * k,
+            divider: 30.0 * k,
+            peak: peak.max(1.0),
+            dot: (4.0 * k).max(3.0),
+            dot_y: 5.6 * k,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     App,
+    /// A minimized window, as a small picture of itself.
+    Window,
     Divider,
 }
 
@@ -114,11 +144,11 @@ struct Bounce {
 }
 
 impl Bounce {
-    fn height(&self) -> f32 {
+    /// How high it is now, 0 to 1 of its jump: a ball's arc, up fast,
+    /// slowing, then falling back.
+    fn arc(&self) -> f32 {
         let u = (self.t / BOUNCE_S).fract();
-        let h = if self.kind == BounceKind::Attention { ATTENTION_H } else { BOUNCE_H };
-        // A ball's arc: up fast, slowing, then falling back.
-        h * 4.0 * u * (1.0 - u)
+        4.0 * u * (1.0 - u)
     }
 
     fn jumps(&self) -> u32 {
@@ -126,9 +156,41 @@ impl Bounce {
     }
 }
 
+/// The slide off the bottom of the screen: 1 = in place, 0 = gone.
+struct Slide {
+    from: f32,
+    to: f32,
+    t: f32,
+    len: f32,
+}
+
+impl Slide {
+    fn at(&self) -> f32 {
+        if self.len <= 0.0 || self.t >= self.len {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * ease_in_out(self.t / self.len)
+        }
+    }
+
+    fn go(&mut self, to: f32, motion: bool) {
+        if to != self.to {
+            let now = self.at();
+            *self = Slide { from: now, to, t: 0.0, len: if motion { SLIDE_S * (to - now).abs() } else { 0.0 } };
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.t < self.len
+    }
+}
+
 struct Tile {
     info: TileInfo,
     presence: Spring,
+    /// Still on its way from where it was (points): along and above.
+    shift: Spring,
+    rise: Spring,
     leaving: bool,
     icon: SpriteVisual,
     brush: CompositionSurfaceBrush,
@@ -136,9 +198,9 @@ struct Tile {
     press: SpriteVisual,
     press_mask: CompositionSurfaceBrush,
     dot: SpriteVisual,
-    /// The surfaces drawn so far: (rest, magnified).
-    small: Option<CompositionDrawingSurface>,
-    big: Option<CompositionDrawingSurface>,
+    /// The pictures drawn so far and their size in px: (rest, magnified).
+    small: Option<(u32, CompositionDrawingSurface)>,
+    big: Option<(u32, CompositionDrawingSurface)>,
     /// What the icon shows now.
     shown: Shown,
     bounce: Option<Bounce>,
@@ -147,8 +209,8 @@ struct Tile {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Nothing,
-    Small,
-    Big,
+    Small(u32),
+    Big(u32),
     Placeholder,
 }
 
@@ -159,64 +221,51 @@ pub struct Spot {
     pub width: f32,
 }
 
-/// The magnification for a tile centred `d` logical px from the pointer:
-/// a raised cosine, full under the pointer and nothing `REACH` tiles away.
-pub fn growth(d: f32, amount: f32) -> f32 {
-    let x = d.abs() / (TILE * REACH);
+/// The magnification for a tile centred `d` points from the pointer: a
+/// raised cosine, full under the pointer and nothing `REACH` icons away.
+pub fn growth(d: f32, m: &Metrics, amount: f32) -> f32 {
+    let x = d.abs() / (m.pitch * REACH);
     if x >= 1.0 {
         return 1.0;
     }
     let bell = 0.5 * (1.0 + (x * std::f32::consts::PI).cos());
-    1.0 + (MAGNIFY - 1.0) * amount * bell
+    1.0 + (m.peak - 1.0) * amount * bell
 }
 
-/// Lay out tiles whose rest widths are `widths` (logical px) with the
-/// pointer at `pointer` (logical px from the glass's left end at rest),
-/// grown by `amount`. Returns each tile's (left, width, scale) and the
-/// glass's left and right ends, all in logical px from the rest left end.
-/// The extra room splits so the point under the pointer stays put.
-pub fn lay_out(widths: &[f32], grows: &[bool], pointer: f32, amount: f32) -> (Vec<(f32, f32, f32)>, f32, f32) {
-    let rest_w: f32 = 2.0 * PAD_X + widths.iter().sum::<f32>();
-    let mut x = PAD_X;
-    let mut scales = Vec::with_capacity(widths.len());
-    let mut left_extra = 0.0;
-    let mut total_extra = 0.0;
-    for (i, &w) in widths.iter().enumerate() {
-        let s = if grows[i] && amount > 0.0 { growth(x + w / 2.0 - pointer, amount) } else { 1.0 };
-        let extra = w * (s - 1.0);
+/// Lay out tiles, each (its room at rest, how much of that is an icon that
+/// grows), with the pointer at `pointer` (points from the glass's left end
+/// at rest), grown by `amount`. The gaps between icons don't grow, only the
+/// icons. Returns each tile's (left, width, scale) and the glass's left and
+/// right ends, all in points from the rest left end. The extra room splits
+/// so the point under the pointer stays put.
+pub fn lay_out(tiles: &[(f32, f32)], m: &Metrics, pointer: f32, amount: f32) -> (Vec<(f32, f32, f32)>, f32, f32) {
+    let rest_w: f32 = 2.0 * m.pad_x + tiles.iter().map(|t| t.0).sum::<f32>();
+    let mut x = m.pad_x;
+    let mut grown = Vec::with_capacity(tiles.len());
+    let (mut left_extra, mut total_extra) = (0.0, 0.0);
+    for &(w, icon) in tiles {
+        let s = if icon > 0.0 && amount > 0.0 { growth(x + w / 2.0 - pointer, m, amount) } else { 1.0 };
+        let extra = icon * (s - 1.0);
         if pointer >= x + w {
             left_extra += extra;
         } else if pointer > x {
             left_extra += extra * (pointer - x) / w;
         }
         total_extra += extra;
-        scales.push(s);
+        grown.push((w + extra, s));
         x += w;
     }
     let left = -left_extra;
-    let mut at = left + PAD_X;
-    let tiles = widths
-        .iter()
-        .zip(&scales)
-        .map(|(&w, &s)| {
-            let t = (at, w * s, s);
-            at += w * s;
+    let mut at = left + m.pad_x;
+    let out = grown
+        .into_iter()
+        .map(|(w, s)| {
+            let t = (at, w, s);
+            at += w;
             t
         })
         .collect();
-    (tiles, left, left + rest_w + total_extra)
-}
-
-fn timespan(ms: f32) -> windows::Foundation::TimeSpan {
-    windows::Foundation::TimeSpan { Duration: (ms * 10_000.0) as i64 }
-}
-
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r, g, b, a }
-}
-
-fn surface(graphics: &CompositionGraphicsDevice, w: f32, h: f32) -> Result<CompositionDrawingSurface> {
-    graphics.CreateDrawingSurface(Size { Width: w.ceil().max(1.0), Height: h.ceil().max(1.0) }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
+    (out, left, left + rest_w + total_extra)
 }
 
 /// Where an icon's picture goes on Apple's grid: the part of the bitmap
@@ -248,25 +297,16 @@ fn on_grid(bgra: &[u8], size: u32, square: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     (from, to)
 }
 
-fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
-    unsafe {
-        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
-        let mut offset = POINT::default();
-        let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
-        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let r = f(&dc);
-        let end = interop.EndDraw();
-        r.and(end)
-    }
+/// An icon taken off the Dock with the pointer.
+struct Lift {
+    key: String,
+    /// Dragged away from the Dock: its room is closed.
+    away: bool,
 }
 
 pub struct Dock {
-    compositor: Compositor,
+    kit: Kit,
     _target: DesktopWindowTarget,
-    graphics: CompositionGraphicsDevice,
-    dwrite: IDWriteFactory,
     whole: ContainerVisual,
     shadow_visual: SpriteVisual,
     shadow: DropShadow,
@@ -288,18 +328,33 @@ pub struct Dock {
     dot_brush: CompositionColorBrush,
     press_brush: CompositionColorBrush,
     label: SpriteVisual,
-    label_for: Option<String>,
+    /// What the label shows: the name, and how far its tail is off centre.
+    label_for: Option<(String, i32)>,
+    label_alpha: f32,
+    label_on: bool,
     tiles: Vec<Tile>,
     pub using_lens: bool,
     palette: Palette,
     scale: f32,
     /// The window's size, px.
     size: (f32, f32),
-    /// The pointer, logical px from the glass's left end at rest; kept
-    /// after it leaves so the icons shrink back where they were.
+    /// The icon size chosen, the size now (it shrinks when there are too
+    /// many apps to fit), and the size pictures are drawn for.
+    chosen: f32,
+    icon_size: Spring,
+    art: f32,
+    /// The size is being dragged: redraw the pictures when it's let go.
+    sizing: bool,
+    peak: f32,
+    /// The pointer, points from the glass's left end at rest; kept after it
+    /// leaves so the icons shrink back where they were.
     pointer: f32,
     inside: bool,
     amount: Spring,
+    slide: Slide,
+    lifted: Option<Lift>,
+    /// No name shown (a menu is open).
+    quiet: bool,
     pressed: Option<String>,
     /// Something changed that the next frame must show.
     dirty: bool,
@@ -312,19 +367,12 @@ pub struct Dock {
 }
 
 impl Dock {
-    pub fn new(hwnd: HWND, palette: Palette, device: &ID3D11Device) -> Result<Dock> {
-        let compositor = Compositor::new()?;
-        let target = unsafe { compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)? };
+    pub fn new(hwnd: HWND, palette: Palette, kit: &Kit) -> Result<Dock> {
+        let compositor = kit.compositor.clone();
+        let target = kit.target(hwnd)?;
         let root = compositor.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
-        let d2d_device = unsafe {
-            let dxgi: IDXGIDevice = device.cast()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            factory.CreateDevice(&dxgi)?
-        };
-        let graphics = unsafe { compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d_device)? };
-        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
         let whole = compositor.CreateContainerVisual()?;
         whole.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
@@ -369,11 +417,11 @@ impl Dock {
         let (divider_brush, dot_brush) = Self::marks(&compositor, &palette)?;
         let press_brush = compositor.CreateColorBrushWithColor(Color { A: 110, R: 0, G: 0, B: 0 })?;
         whole.SetOpacity(0.0)?;
+        let mut icon_size = Spring::new(0.3, 1.0);
+        icon_size.snap(64.0);
         Ok(Dock {
-            compositor,
+            kit: kit.clone(),
             _target: target,
-            graphics,
-            dwrite,
             whole,
             shadow_visual,
             shadow,
@@ -396,14 +444,24 @@ impl Dock {
             press_brush,
             label,
             label_for: None,
+            label_alpha: 0.0,
+            label_on: false,
             tiles: Vec::new(),
             using_lens: false,
             palette,
             scale: 0.0,
             size: (0.0, 0.0),
+            chosen: 64.0,
+            icon_size,
+            art: 64.0,
+            sizing: false,
+            peak: 1.2,
             pointer: 0.0,
             inside: false,
-            amount: Spring::new(AMOUNT.0, AMOUNT.1),
+            amount: Spring::new(AMOUNT.0, AMOUNT.1).fine(),
+            slide: Slide { from: 1.0, to: 1.0, t: 0.0, len: 0.0 },
+            lifted: None,
+            quiet: false,
             pressed: None,
             dirty: true,
             motion: true,
@@ -420,24 +478,40 @@ impl Dock {
     }
 
     pub fn compositor(&self) -> &Compositor {
-        &self.compositor
+        &self.kit.compositor
     }
 
     pub fn set_palette(&mut self, palette: Palette) -> Result<()> {
         self.palette = palette;
         self.tint_brush.SetColor(palette.tint)?;
         self.rim_brush.SetColor(palette.rim)?;
-        let (d, t) = Self::marks(&self.compositor, &palette)?;
+        let (d, t) = Self::marks(&self.kit.compositor, &palette)?;
         self.divider_brush.SetColor(d.Color()?)?;
         self.dot_brush.SetColor(t.Color()?)?;
-        self.shadow.SetOpacity(palette.shadow * 0.8)?;
+        self.shadow_strength()?;
         self.label_for = None;
         self.dirty = true;
         Ok(())
     }
 
+    /// A Mac's Dock barely casts a shadow: wide and faint.
+    fn shadow_strength(&self) -> Result<()> {
+        self.shadow.SetOpacity(self.palette.shadow * 0.35)
+    }
+
     pub fn set_motion(&mut self, motion: bool) {
         self.motion = motion;
+    }
+
+    /// The icon size (points) and the magnification (1: none). `dragging`:
+    /// more changes are coming, so keep the pictures and don't ease.
+    pub fn set_look(&mut self, size: f32, peak: f32, dragging: bool) {
+        self.chosen = size;
+        self.peak = peak;
+        self.sizing = dragging;
+        self.fit(!dragging && self.motion);
+        self.label_for = None;
+        self.dirty = true;
     }
 
     /// The window is `w` x `h` px at display `scale`.
@@ -446,26 +520,46 @@ impl Dock {
         self.size = (w, h);
         self.scale = scale;
         if rescaled {
-            // Icons are drawn at their exact size: new scale, new icons.
-            self.surfaces.clear();
-            self.icon_pixels.clear();
-            for t in &mut self.tiles {
-                t.small = None;
-                t.big = None;
-                t.shown = Shown::Nothing;
-            }
-            // A Mac's Dock barely casts a shadow: wide and faint.
             self.shadow.SetBlurRadius(28.0 * scale)?;
             self.shadow.SetOffset(Vector3 { X: 0.0, Y: 6.0 * scale, Z: 0.0 })?;
-            self.shadow.SetOpacity(self.palette.shadow * 0.35)?;
+            self.shadow_strength()?;
             self.label_for = None;
         }
+        self.fit(false);
         self.dirty = true;
         self.apply()
     }
 
+    /// The size icons get: as chosen, or less if they wouldn't all fit.
+    fn fit(&mut self, ease: bool) {
+        if self.scale <= 0.0 {
+            return;
+        }
+        let m = Metrics::new(1.0, 1.0);
+        let wide: f32 = 2.0 * m.pad_x + self.tiles.iter().filter(|t| !t.leaving).map(|t| if t.info.kind == Kind::Divider { m.divider } else { m.pitch }).sum::<f32>();
+        let most = self.size.0 / self.scale * WIDEST / wide;
+        let size = self.chosen.min(most).max(16.0);
+        if ease {
+            self.icon_size.target = size;
+        } else {
+            self.icon_size.snap(size);
+        }
+        if !self.sizing {
+            self.art = size;
+        }
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        Metrics::new(self.icon_size.value, self.peak)
+    }
+
+    /// The measures once any resizing has settled.
+    pub fn settled_metrics(&self) -> Metrics {
+        Metrics::new(self.icon_size.target, self.peak)
+    }
+
     pub fn appear(&self) -> Result<()> {
-        let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+        let fade = self.kit.compositor.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrame(0.0, 0.0)?;
         fade.InsertKeyFrame(1.0, 1.0)?;
         fade.SetDuration(timespan(if self.motion { 260.0 } else { 1.0 }))?;
@@ -497,12 +591,18 @@ impl Dock {
 
     /// The glass band the lens draws: full width, around the glass (px).
     pub fn lens_band(&self) -> (f32, f32) {
-        let top = self.glass_top() - 24.0 * self.scale;
+        let top = self.home_top(&self.metrics()) - 24.0 * self.scale;
         (top.max(0.0).floor(), self.size.1.ceil())
     }
 
-    fn glass_top(&self) -> f32 {
-        self.size.1 - (BOTTOM_GAP + DOCK_H) * self.scale
+    /// The glass's top while in place, px.
+    fn home_top(&self, m: &Metrics) -> f32 {
+        self.size.1 - (BOTTOM_GAP * self.scale).round() - (m.height * self.scale).round()
+    }
+
+    /// How far down the glass goes to be gone, px.
+    fn hide_by(&self, m: &Metrics) -> f32 {
+        (m.height + BOTTOM_GAP + 4.0) * self.scale
     }
 
     /// The glass now: (left, top, width, height) px in the window.
@@ -511,7 +611,7 @@ impl Dock {
     }
 
     pub fn radius(&self) -> f32 {
-        RADIUS * self.scale
+        self.metrics().radius * self.scale
     }
 
     /// The glass's left end at rest, px.
@@ -519,14 +619,10 @@ impl Dock {
         (self.size.0 - self.rest_width() * self.scale) / 2.0
     }
 
-    /// The glass's width at rest, logical px.
+    /// The glass's width at rest, points.
     fn rest_width(&self) -> f32 {
-        2.0 * PAD_X + self.tiles.iter().map(|t| self.tile_w(t)).sum::<f32>()
-    }
-
-    fn tile_w(&self, t: &Tile) -> f32 {
-        let w = if t.info.kind == Kind::Divider { DIVIDER_W } else { TILE };
-        w * t.presence.value.clamp(0.0, 1.2)
+        let m = self.metrics();
+        2.0 * m.pad_x + self.tiles.iter().map(|t| room(t, &m).0).sum::<f32>()
     }
 
     /// The area that takes clicks while the pointer is away: the glass, a
@@ -535,23 +631,96 @@ impl Dock {
         let s = self.scale;
         let l = self.rest_left();
         let r = l + self.rest_width() * s;
-        let t = self.glass_top();
+        let t = self.home_top(&self.metrics());
         ((l - 8.0 * s).floor() as i32, (t - 8.0 * s).floor() as i32, (r + 8.0 * s).ceil() as i32, self.size.1.ceil() as i32)
     }
 
     /// The area that takes clicks while the pointer is on the Dock: room for
     /// grown icons and the name too.
     pub fn reach_area(&self) -> (i32, i32, i32, i32) {
-        let s = self.scale;
-        let extra = (MAGNIFY - 1.0) * TILE * REACH * 1.1 * s;
+        let m = self.metrics();
+        let extra = (m.peak - 1.0) * m.icon * REACH * 1.1 * self.scale + 60.0 * self.scale;
         let (l, _, r, b) = self.rest_area();
         ((l as f32 - extra).max(0.0) as i32, 0, (r as f32 + extra).min(self.size.0) as i32, b)
+    }
+
+    /// While the Dock is off the screen: the strip along the bottom edge,
+    /// as wide as the Dock, that brings it back.
+    pub fn edge_area(&self) -> (i32, i32, i32, i32) {
+        let l = self.rest_left();
+        let r = l + self.rest_width() * self.scale;
+        let b = self.size.1.ceil() as i32;
+        (l.floor() as i32, b - 2, r.ceil() as i32, b)
+    }
+
+    /// Slide in under the pointer at `x` px: the icons come up already
+    /// grown, as on a Mac.
+    pub fn show(&mut self, x: Option<f32>) {
+        let gone = self.gone();
+        self.slide.go(1.0, self.motion);
+        self.pointer(x);
+        if gone && x.is_some() {
+            self.amount.snap(1.0);
+        }
+        self.dirty = true;
+    }
+
+    /// Slide off the screen; the icons stay grown on the way.
+    pub fn hide(&mut self) {
+        self.slide.go(0.0, self.motion);
+        self.inside = false;
+        self.pressed = None;
+        if !self.slide.moving() {
+            self.amount.snap(0.0);
+        }
+        self.dirty = true;
+    }
+
+    /// In place, or on its way there.
+    pub fn is_out(&self) -> bool {
+        self.slide.to > 0.5
+    }
+
+    /// Off the screen entirely.
+    pub fn gone(&self) -> bool {
+        self.slide.to < 0.5 && !self.slide.moving()
+    }
+
+    /// Each tile's centre at rest, points from the Dock's middle.
+    fn centres(&self) -> Vec<(String, f32)> {
+        let m = self.metrics();
+        let mut x = m.pad_x - self.rest_width() / 2.0;
+        self.tiles
+            .iter()
+            .map(|t| {
+                let w = room(t, &m).0;
+                x += w;
+                (t.info.key.clone(), x - w / 2.0)
+            })
+            .collect()
+    }
+
+    /// Tiles changed places: each moves there from where it was.
+    fn glide_from(&mut self, before: &[(String, f32)]) {
+        if !self.motion {
+            return;
+        }
+        let now = self.centres();
+        for (t, (key, x)) in self.tiles.iter_mut().zip(&now) {
+            if let Some((_, was)) = before.iter().find(|(k, _)| k == key) {
+                if (was - x).abs() > 0.5 {
+                    t.shift.value += was - x;
+                    t.shift.target = 0.0;
+                }
+            }
+        }
     }
 
     /// Show these tiles. Tiles new since the last call open room for
     /// themselves; tiles gone close theirs.
     pub fn set_tiles(&mut self, infos: Vec<TileInfo>) -> Result<()> {
         let first = self.tiles.is_empty();
+        let before = self.centres();
         let mut next: Vec<Tile> = Vec::with_capacity(infos.len());
         let order: Vec<String> = self.tiles.iter().map(|t| t.info.key.clone()).collect();
         let mut old: Vec<Tile> = std::mem::take(&mut self.tiles);
@@ -563,11 +732,8 @@ impl Dock {
                     t.big = None;
                     t.shown = Shown::Nothing;
                 }
-                if t.leaving {
-                    t.leaving = false;
-                    t.presence.target = 1.0;
-                    t.presence.tune(PRESENCE.0, PRESENCE.1);
-                }
+                t.leaving = false;
+                t.presence.target = 1.0;
                 t.dot.SetIsVisible(info.running)?;
                 t.info = info;
                 next.push(t);
@@ -583,7 +749,7 @@ impl Dock {
         }
         // Gone: keep their place while their room closes, where they were.
         for mut t in old {
-            if !self.motion {
+            if !self.motion || t.presence.value < 0.01 {
                 self.drop_tile(&t)?;
                 continue;
             }
@@ -597,12 +763,14 @@ impl Dock {
             next.insert(at, t);
         }
         self.tiles = next;
+        self.glide_from(&before);
+        self.fit(self.motion && !first);
         self.dirty = true;
         self.apply()
     }
 
     fn new_tile(&self, info: TileInfo) -> Result<Tile> {
-        let c = &self.compositor;
+        let c = &self.kit.compositor;
         let icon = c.CreateSpriteVisual()?;
         let brush = c.CreateSurfaceBrush()?;
         brush.SetStretch(CompositionStretch::Fill)?;
@@ -621,12 +789,6 @@ impl Dock {
         self.icons.Children()?.InsertAtTop(&icon)?;
         let dot = c.CreateSpriteVisual()?;
         dot.SetBrush(&self.dot_brush)?;
-        let circle = c.CreateEllipseGeometry()?;
-        let r = DOT * self.scale.max(1.0) / 2.0;
-        circle.SetRadius(Vector2 { X: r, Y: r })?;
-        circle.SetCenter(Vector2 { X: r, Y: r })?;
-        dot.SetClip(&c.CreateGeometricClipWithGeometry(&circle)?)?;
-        dot.SetSize(Vector2 { X: 2.0 * r, Y: 2.0 * r })?;
         dot.SetIsVisible(info.running)?;
         self.icons.Children()?.InsertAtTop(&dot)?;
         if info.kind == Kind::Divider {
@@ -634,7 +796,9 @@ impl Dock {
         }
         Ok(Tile {
             info,
-            presence: Spring::new(PRESENCE.0, PRESENCE.1),
+            presence: Spring::new(PRESENCE.0, PRESENCE.1).fine(),
+            shift: Spring::new(SHIFT.0, SHIFT.1),
+            rise: Spring::new(SHIFT.0, SHIFT.1),
             leaving: false,
             icon,
             brush,
@@ -655,7 +819,7 @@ impl Dock {
 
     /// Icon sizes in px: at rest and fully grown.
     pub fn icon_sizes(&self) -> (u32, u32) {
-        ((ICON * self.scale).round() as u32, (ICON * MAGNIFY * self.scale).round() as u32)
+        ((self.art * self.scale).round() as u32, (self.art * self.peak.max(1.0) * self.scale).round() as u32)
     }
 
     pub fn add_icon(&mut self, pixels: Pixels) {
@@ -674,7 +838,7 @@ impl Dock {
             return None;
         }
         let made = (|| -> Result<CompositionDrawingSurface> {
-            let s = surface(&self.graphics, size as f32, size as f32)?;
+            let s = self.kit.surface(size as f32, size as f32)?;
             paint(&s, |dc| unsafe {
                 let bmp = dc.CreateBitmap2(
                     D2D_SIZE_U { width: px.size, height: px.size },
@@ -698,10 +862,10 @@ impl Dock {
     /// A stand-in until (or if never) an icon arrives: a soft rounded square
     /// with the name's first letter.
     fn placeholder(&self, name: &str) -> Result<CompositionDrawingSurface> {
-        let size = (ICON * MAGNIFY * self.scale).round();
-        let s = surface(&self.graphics, size, size)?;
+        let size = self.icon_sizes().1 as f32;
+        let s = self.kit.surface(size, size)?;
         let letter: Vec<u16> = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().encode_utf16().collect();
-        let format = unsafe { self.dwrite.CreateTextFormat(w!("Segoe UI Variable Display"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * 0.45, w!(""))? };
+        let format = unsafe { self.kit.dwrite.CreateTextFormat(w!("Segoe UI Variable Display"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * 0.45, w!(""))? };
         unsafe {
             format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -710,7 +874,7 @@ impl Dock {
             let inset = size * (1.0 - BODY) / 2.0;
             let r = D2D_RECT_F { left: inset, top: inset, right: size - inset, bottom: size - inset };
             let fill = dc.CreateSolidColorBrush(&rgba(0.55, 0.57, 0.62, 1.0), None)?;
-            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: size * 0.22, radiusY: size * 0.22 }, &fill);
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: size * 0.18, radiusY: size * 0.18 }, &fill);
             let ink = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.95), None)?;
             dc.DrawText(&letter, &format, &r, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             Ok(())
@@ -720,20 +884,29 @@ impl Dock {
 
     /// Icons still to load: (source, px).
     pub fn icons_needed(&self) -> Vec<(Icon, u32)> {
+        if self.sizing || self.scale <= 0.0 {
+            return Vec::new();
+        }
         let (small, big) = self.icon_sizes();
         let mut out = Vec::new();
         for t in &self.tiles {
             let Some(icon) = &t.info.icon else { continue };
             for size in [small, big] {
                 let key = (icon.clone(), size);
-                if !self.surfaces.contains_key(&key) && !self.icon_pixels.contains_key(&key) {
+                if !self.surfaces.contains_key(&key) && !self.icon_pixels.contains_key(&key) && !out.contains(&key) {
                     out.push(key);
                 }
             }
         }
         out.sort_by_key(|(_, s)| *s);
-        out.dedup();
         out
+    }
+
+    /// Drop pictures drawn for sizes no longer used.
+    fn forget_old_art(&mut self) {
+        let (small, big) = self.icon_sizes();
+        self.surfaces.retain(|(_, s), _| *s == small || *s == big);
+        self.icon_pixels.retain(|(_, s), _| *s == small || *s == big);
     }
 
     /// Mark an icon as never coming (the loader found nothing).
@@ -772,47 +945,144 @@ impl Dock {
         self.dirty = true;
     }
 
-    /// Put the pointer over tile `at` (fractions between tiles), for tests.
-    pub fn pointer_at_tile(&mut self, at: f32) {
-        let mut x = PAD_X;
+    /// Where tile `at` is (fractions between tiles) in window px, for tests.
+    pub fn tile_px(&self, at: f32) -> f32 {
+        let m = self.metrics();
+        let mut x = m.pad_x;
         let i = at.floor().max(0.0) as usize;
         for (n, t) in self.tiles.iter().enumerate() {
-            let w = self.tile_w(t);
+            let w = room(t, &m).0;
             if n == i {
                 x += w * (0.5 + at.fract());
                 break;
             }
             x += w;
         }
-        self.pointer(Some(self.rest_left() + x * self.scale));
+        self.rest_left() + x * self.scale
     }
 
     pub fn inside(&self) -> bool {
         self.inside
     }
 
-    /// The tile under `x`, `y` px in the window, if an app's.
+    /// The tile under `x`, `y` px in the window, if one that can be clicked.
     pub fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
-        if y < self.glass_top() - (MAGNIFY - 1.0) * ICON * self.scale - 4.0 * self.scale {
+        let m = self.metrics();
+        if y < self.home_top(&m) - (m.peak - 1.0) * m.icon * self.scale - 4.0 * self.scale {
             return None;
         }
-        self.spots.iter().zip(&self.tiles).position(|(s, t)| t.info.kind == Kind::App && !t.leaving && x >= s.left && x < s.left + s.width)
+        self.spots.iter().zip(&self.tiles).position(|(s, t)| t.info.kind != Kind::Divider && !t.leaving && x >= s.left && x < s.left + s.width)
+    }
+
+    /// The divider under `x`, `y` px, if on one.
+    pub fn divider_at(&self, x: f32, y: f32) -> bool {
+        y >= self.home_top(&self.metrics()) && self.spots.iter().zip(&self.tiles).any(|(s, t)| t.info.kind == Kind::Divider && x >= s.left && x < s.left + s.width)
     }
 
     /// Is `y` px (and `x`) on the Dock, grown icons included?
     pub fn over(&self, x: f32, y: f32) -> bool {
-        let (gl, gt, gw, _) = self.glass_rect;
-        let top = gt - (MAGNIFY - 1.0) * ICON * self.scale * self.amount.value.max(0.0) - 6.0 * self.scale;
-        x >= gl && x <= gl + gw && y >= top
+        let (gl, _, gw, _) = self.glass_rect;
+        let m = self.metrics();
+        // Grown icons stand above the glass by what they outgrow its top room.
+        let above = ((m.peak - 1.0) * m.icon * self.amount.value.clamp(0.0, 1.0) - m.top).max(0.0);
+        x >= gl && x <= gl + gw && y >= self.home_top(&m) - above * self.scale
     }
 
     pub fn key(&self, i: usize) -> Option<&str> {
         self.tiles.get(i).map(|t| t.info.key.as_str())
     }
 
+    /// A tile's middle, and its picture's top, px in the window: where its
+    /// menu points.
+    pub fn anchor(&self, i: usize) -> Option<(f32, f32)> {
+        let spot = self.spots.get(i)?;
+        let m = self.metrics();
+        Some((spot.left + spot.width / 2.0, self.home_top(&m)))
+    }
+
     pub fn press(&mut self, key: Option<String>) {
         self.pressed = key;
         self.dirty = true;
+    }
+
+    /// While a menu is open: no names, but the icons stay as they are.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+        self.pressed = None;
+        self.dirty = true;
+    }
+
+    /// The same tile under a new name (an app was kept or let go).
+    pub fn rename(&mut self, key: &str, new: &str) {
+        if let Some(t) = self.tiles.iter_mut().find(|t| t.info.key == key) {
+            t.info.key = new.to_string();
+        }
+    }
+
+    /// Where `key`'s icon is drawn now: its middle and size, px.
+    pub fn drawn_at(&self, key: &str) -> Option<(f32, f32, f32)> {
+        let t = self.tiles.iter().find(|t| t.info.key == key)?;
+        let (at, size) = (t.icon.Offset().ok()?, t.icon.Size().ok()?.X);
+        Some((at.X + size / 2.0, at.Y + size / 2.0, size))
+    }
+
+    /// Take `key`'s icon off the Dock, leaving its room.
+    pub fn lift(&mut self, key: &str) {
+        self.lifted = Some(Lift { key: key.to_string(), away: false });
+        self.pressed = None;
+        self.amount.target = 0.0;
+        self.dirty = true;
+    }
+
+    /// The lifted icon is over the Dock at `x` px (its room opens there), or
+    /// away from it (`None`: its room closes).
+    pub fn lift_over(&mut self, x: Option<f32>) {
+        let Some(l) = &mut self.lifted else { return };
+        l.away = x.is_none();
+        let key = l.key.clone();
+        let Some(from) = self.tiles.iter().position(|t| t.info.key == key) else { return };
+        self.tiles[from].presence.target = if x.is_some() { 1.0 } else { 0.0 };
+        self.dirty = true;
+        let Some(x) = x else { return };
+        let at = (x - self.size.0 / 2.0) / self.scale;
+        let before = self.centres();
+        // Among the apps: everything before the first divider.
+        let end = self.tiles.iter().position(|t| t.info.kind == Kind::Divider).unwrap_or(self.tiles.len());
+        let to = (0..end).filter(|&i| i != from && before[i].1 < at).count();
+        if to != from && from < end {
+            let t = self.tiles.remove(from);
+            self.tiles.insert(to, t);
+            self.glide_from(&before);
+        }
+    }
+
+    /// Whether the lifted icon is away from the Dock.
+    pub fn lift_away(&self) -> bool {
+        self.lifted.as_ref().is_some_and(|l| l.away)
+    }
+
+    /// Let go of the lifted icon at `x`, `y` px (its middle): it settles
+    /// into its room from there. Returns the tiles' order.
+    pub fn put_down(&mut self, x: f32, y: f32) -> Vec<String> {
+        if let Some(l) = self.lifted.take() {
+            let m = self.metrics();
+            let home = self.home_top(&m) + (m.top + m.icon / 2.0) * self.scale;
+            let centre = self.centres().iter().find(|(k, _)| *k == l.key).map(|(_, c)| self.size.0 / 2.0 + c * self.scale);
+            if let (Some(t), Some(c)) = (self.tiles.iter_mut().find(|t| t.info.key == l.key), centre) {
+                if !l.away && self.motion {
+                    t.shift.launch((x - c) / self.scale, 0.0);
+                    t.rise.launch((home - y) / self.scale, 0.0);
+                }
+            }
+        }
+        self.dirty = true;
+        self.tiles.iter().filter(|t| !t.leaving).map(|t| t.info.key.clone()).collect()
+    }
+
+    /// `key`'s biggest picture, for the icon being dragged.
+    pub fn picture(&self, key: &str) -> Option<CompositionDrawingSurface> {
+        let t = self.tiles.iter().find(|t| t.info.key == key)?;
+        t.big.as_ref().or(t.small.as_ref()).map(|(_, s)| s.clone())
     }
 
     /// Bounce `key`'s icon while its app starts (until `landed`).
@@ -834,16 +1104,34 @@ impl Dock {
         }
     }
 
+    /// An icon is asking for attention: it shows even while the Dock's away.
+    pub fn calling(&self) -> bool {
+        self.tiles.iter().any(|t| t.bounce.as_ref().is_some_and(|b| b.kind == BounceKind::Attention))
+    }
+
     pub fn moving(&self) -> bool {
-        self.dirty || self.amount.moving() || self.tiles.iter().any(|t| t.presence.moving() || t.bounce.is_some())
+        self.dirty
+            || self.amount.moving()
+            || self.slide.moving()
+            || self.icon_size.moving()
+            || (self.label_alpha > 0.0 && !self.label_on)
+            || self.tiles.iter().any(|t| t.presence.moving() || t.shift.moving() || t.rise.moving() || t.bounce.is_some())
     }
 
     /// Move everything on by `dt` seconds. True while still moving.
     pub fn step(&mut self, dt: f32) -> Result<bool> {
         self.amount.step(dt);
+        self.icon_size.step(dt);
+        self.slide.t = (self.slide.t + dt).min(self.slide.len);
+        if self.gone() {
+            self.amount.snap(0.0);
+        }
+        self.label_alpha = if self.label_on { 1.0 } else { (self.label_alpha - dt / LABEL_FADE_S).max(0.0) };
         let mut gone = Vec::new();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             t.presence.step(dt);
+            t.shift.step(dt);
+            t.rise.step(dt);
             if t.leaving && (!t.presence.moving() || t.presence.value < 0.01) {
                 gone.push(i);
             }
@@ -865,7 +1153,11 @@ impl Dock {
             self.drop_tile(&t)?;
         }
         self.apply()?;
-        Ok(self.moving())
+        let moving = self.moving();
+        if !moving {
+            self.forget_old_art();
+        }
+        Ok(moving)
     }
 
     /// Place everything where the motion has it now.
@@ -875,55 +1167,62 @@ impl Dock {
             return Ok(());
         }
         let s = self.scale;
-        let widths: Vec<f32> = self.tiles.iter().map(|t| self.tile_w(t)).collect();
-        let grows: Vec<bool> = self.tiles.iter().map(|t| t.info.kind == Kind::App).collect();
+        let m = self.metrics();
+        let here = self.slide.at();
+        let rooms: Vec<(f32, f32)> = self.tiles.iter().map(|t| room(t, &m)).collect();
         let amount = self.amount.value.clamp(0.0, 1.0);
-        let (lay, left, right) = lay_out(&widths, &grows, self.pointer, amount);
+        let (lay, left, right) = lay_out(&rooms, &m, self.pointer, amount);
         let x0 = self.rest_left();
-        let top = self.glass_top();
-        let (gl, gw, gh) = (x0 + left * s, (right - left) * s, DOCK_H * s);
+        let down = (1.0 - here) * self.hide_by(&m);
+        let home = self.home_top(&m);
+        let top = home + down;
+        let (gl, gw, gh) = (x0 + left * s, (right - left) * s, (m.height * s).round());
         self.glass_rect = (gl, top, gw, gh);
-        self.place_glass(gl, top, gw, gh)?;
+        self.place_glass(gl, top, gw, gh, m.radius * s)?;
+        self.whole.SetIsVisible(!self.gone() || self.calling())?;
 
         let (small, big) = self.icon_sizes();
-        let base_bottom = top + (ICON_TOP + ICON) * s;
+        let base_bottom = top + (m.top + m.icon) * s;
         let mut spots = Vec::with_capacity(lay.len());
         let mut divider = 0;
         let mut hovered = None;
+        let pointer_px = x0 + self.pointer * s;
         for i in 0..self.tiles.len() {
             let (tl, tw, scale) = lay[i];
             let spot = Spot { left: x0 + tl * s, width: tw * s };
             spots.push(spot);
             let presence = self.tiles[i].presence.value.clamp(0.0, 1.0);
+            let shift = self.tiles[i].shift.value * s;
             if self.tiles[i].info.kind == Kind::Divider {
                 let line = self.divider(divider)?;
                 divider += 1;
                 let hair = s.max(1.0).round();
-                let h = DOCK_H * 0.56 * s;
+                let h = (gh * 0.72).round();
                 line.SetSize(Vector2 { X: hair, Y: h })?;
-                line.SetOffset(Vector3 { X: (spot.left + spot.width / 2.0 - hair / 2.0).round(), Y: top + (DOCK_H * s - h) / 2.0, Z: 0.0 })?;
+                line.SetOffset(Vector3 { X: (spot.left + shift + spot.width / 2.0 - hair / 2.0).round(), Y: top + ((gh - h) / 2.0).round(), Z: 0.0 })?;
                 line.SetOpacity(presence)?;
                 continue;
             }
             // The icon's picture: crisp at rest, the big one when grown.
-            let display = ICON * scale * s;
-            let want_big = display > small as f32 * 1.06;
-            let needs = self.tiles[i].small.is_none() || (want_big && self.tiles[i].big.is_none());
-            if needs {
-                if let Some(icon) = self.tiles[i].info.icon.clone() {
-                    if self.tiles[i].small.is_none() {
-                        self.tiles[i].small = self.icon_surface(&icon, small);
+            // Pictures for an earlier size serve until the new ones come.
+            let want_big = scale > 1.03;
+            if let Some(icon) = self.tiles[i].info.icon.clone() {
+                if self.tiles[i].small.as_ref().map(|p| p.0) != Some(small) {
+                    if let Some(p) = self.icon_surface(&icon, small) {
+                        self.tiles[i].small = Some((small, p));
                     }
-                    if self.tiles[i].big.is_none() {
-                        self.tiles[i].big = self.icon_surface(&icon, big);
+                }
+                if self.tiles[i].big.as_ref().map(|p| p.0) != Some(big) {
+                    if let Some(p) = self.icon_surface(&icon, big) {
+                        self.tiles[i].big = Some((big, p));
                     }
                 }
             }
             let t = &self.tiles[i];
             let (want, surf) = match (want_big, &t.small, &t.big) {
-                (true, _, Some(b)) => (Shown::Big, Some(b.clone())),
-                (_, Some(sm), _) => (Shown::Small, Some(sm.clone())),
-                (false, None, Some(b)) => (Shown::Big, Some(b.clone())),
+                (true, _, Some((n, b))) => (Shown::Big(*n), Some(b.clone())),
+                (_, Some((n, sm)), _) => (Shown::Small(*n), Some(sm.clone())),
+                (false, None, Some((n, b))) => (Shown::Big(*n), Some(b.clone())),
                 _ if t.info.icon.is_none() => (Shown::Placeholder, None),
                 _ => (Shown::Nothing, None),
             };
@@ -937,20 +1236,41 @@ impl Dock {
                     t.press_mask.SetSurface(&surf)?;
                 }
             }
+            let lifted = self.lifted.as_ref().is_some_and(|l| l.key == t.info.key);
             let t = &mut self.tiles[i];
             t.shown = want;
-            let has_picture = want != Shown::Nothing;
-            let size = ICON * scale * s * presence;
-            let lift = t.bounce.as_ref().map(|b| b.height()).unwrap_or(0.0) * s;
-            let cx = spot.left + spot.width / 2.0;
+            let has_picture = want != Shown::Nothing && !lifted;
+            let size = m.icon * scale * s * presence;
+            // Away from the screen, an app asking for attention jumps up
+            // over the edge as high as it would from the Dock.
+            let lift = match &t.bounce {
+                Some(b) if b.kind == BounceKind::Attention => b.arc() * (ATTENTION_H * m.icon * s + down),
+                Some(b) => b.arc() * BOUNCE_H * m.icon * s,
+                None => 0.0,
+            };
+            let cx = spot.left + shift + spot.width / 2.0;
+            let (ix, iy) = (cx - size / 2.0, base_bottom - size - lift - t.rise.value * s);
+            // Whole px at rest, so the picture stays sharp; gliding from
+            // there as it grows.
+            let k = ((scale - 1.0) * 25.0 + (1.0 - presence) * 25.0).clamp(0.0, 1.0);
+            let still = if t.shift.moving() || t.rise.moving() || self.slide.t < self.slide.len || t.bounce.is_some() { 1.0 } else { k };
+            let snap = |v: f32| v.round() + (v - v.round()) * still;
             t.icon.SetSize(Vector2 { X: size, Y: size })?;
-            t.icon.SetOffset(Vector3 { X: cx - size / 2.0, Y: base_bottom - size - lift, Z: 0.0 })?;
-            t.icon.SetOpacity(if t.leaving { presence } else { presence.max(0.0).powf(0.5) })?;
+            t.icon.SetOffset(Vector3 { X: snap(ix), Y: snap(iy), Z: 0.0 })?;
+            t.icon.SetOpacity(if t.leaving { presence } else { presence.powf(0.5) })?;
             t.icon.SetIsVisible(has_picture)?;
             t.press.SetIsVisible(self.pressed.as_deref() == Some(t.info.key.as_str()))?;
-            let r = DOT * s.max(1.0) / 2.0;
-            t.dot.SetOffset(Vector3 { X: (cx - r).round(), Y: (top + (DOCK_H - DOT_Y) * s - r).round(), Z: 0.0 })?;
-            if self.inside && !t.leaving && self.pointer_px() >= spot.left && self.pointer_px() < spot.left + spot.width {
+            let d = (m.dot * s).round().max(3.0);
+            if (t.dot.Size()?.X - d).abs() > 0.1 {
+                let circle = self.kit.compositor.CreateEllipseGeometry()?;
+                circle.SetRadius(Vector2 { X: d / 2.0, Y: d / 2.0 })?;
+                circle.SetCenter(Vector2 { X: d / 2.0, Y: d / 2.0 })?;
+                t.dot.SetClip(&self.kit.compositor.CreateGeometricClipWithGeometry(&circle)?)?;
+                t.dot.SetSize(Vector2 { X: d, Y: d })?;
+            }
+            t.dot.SetOffset(Vector3 { X: (cx - d / 2.0).round(), Y: (top + gh - m.dot_y * s - d / 2.0).round(), Z: 0.0 })?;
+            t.dot.SetOpacity(presence)?;
+            if self.inside && self.lifted.is_none() && !t.leaving && pointer_px >= spot.left && pointer_px < spot.left + spot.width {
                 hovered = Some(i);
             }
         }
@@ -958,16 +1278,12 @@ impl Dock {
             extra.SetIsVisible(false)?;
         }
         self.spots = spots;
-        self.place_label(hovered)
-    }
-
-    fn pointer_px(&self) -> f32 {
-        self.rest_left() + self.pointer * self.scale
+        self.place_label(hovered, &m, top, here)
     }
 
     fn divider(&mut self, i: usize) -> Result<SpriteVisual> {
         while self.dividers.len() <= i {
-            let v = self.compositor.CreateSpriteVisual()?;
+            let v = self.kit.compositor.CreateSpriteVisual()?;
             v.SetBrush(&self.divider_brush)?;
             self.icons.Children()?.InsertAtBottom(&v)?;
             self.dividers.push(v);
@@ -977,35 +1293,22 @@ impl Dock {
         Ok(v)
     }
 
-    fn place_glass(&mut self, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
-        let s = self.scale;
-        let r = RADIUS * s;
+    fn place_glass(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32) -> Result<()> {
         let size = Vector2 { X: w, Y: h };
         self.glass_root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.glass_root.SetSize(size)?;
         self.glass_clip.SetSize(size)?;
         self.glass_clip.SetCornerRadius(Vector2 { X: r, Y: r })?;
-        let hair = s.max(1.0);
+        let hair = self.scale.max(1.0);
         self.rim_geometry.SetOffset(Vector2 { X: hair / 2.0, Y: hair / 2.0 })?;
         self.rim_geometry.SetSize(Vector2 { X: w - hair, Y: h - hair })?;
         self.rim_geometry.SetCornerRadius(Vector2 { X: r - hair / 2.0, Y: r - hair / 2.0 })?;
         self.rim_shape.SetStrokeThickness(hair)?;
         self.shadow_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.shadow_visual.SetSize(size)?;
-        if (self.mask_radius - r).abs() > 0.01 {
+        if (self.mask_radius - r).abs() > 0.5 {
             self.mask_radius = r;
-            let side = 2.0 * r.ceil() + 2.0;
-            let mask = surface(&self.graphics, side, side)?;
-            paint(&mask, |dc| unsafe {
-                let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
-                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom: side }, radiusX: r, radiusY: r }, &black);
-                Ok(())
-            })?;
-            let source = self.compositor.CreateSurfaceBrushWithSurface(&mask)?;
-            let grid = self.compositor.CreateNineGridBrush()?;
-            grid.SetSource(&source)?;
-            grid.SetInsets(r.ceil() + 1.0)?;
-            self.shadow.SetMask(&grid)?;
+            self.shadow.SetMask(&self.kit.rounded_mask(r)?)?;
         }
         if let Some(b) = &self.lens_brush {
             // Mac glass is drawn for the band around the glass.
@@ -1016,68 +1319,133 @@ impl Dock {
     }
 
     /// The name above the pointed-at icon.
-    fn place_label(&mut self, hovered: Option<usize>) -> Result<()> {
-        let Some(i) = hovered else {
-            self.label.SetIsVisible(false)?;
-            return Ok(());
-        };
+    fn place_label(&mut self, hovered: Option<usize>, m: &Metrics, glass_top: f32, here: f32) -> Result<()> {
         let s = self.scale;
-        let name = self.tiles[i].info.name.clone();
-        if self.label_for.as_deref() != Some(name.as_str()) {
-            self.draw_label(&name)?;
-            self.label_for = Some(name);
+        self.label_on = hovered.is_some() && self.pressed.is_none() && !self.quiet;
+        if let (Some(i), true) = (hovered, self.label_on) {
+            let name = self.tiles[i].info.name.clone();
+            let spot = self.spots[i];
+            let centre = spot.left + spot.width / 2.0;
+            let (_, tw) = self.label_text(&name)?;
+            let w = (tw + 2.0 * LABEL_PAD * s).ceil();
+            let left = (centre - w / 2.0).clamp(0.0, (self.size.0 - w).max(0.0)).round();
+            // Pushed in from the screen's edge, the tail still points at the
+            // icon.
+            let room = w / 2.0 - LABEL_H * s / 2.0 - TAIL_W * s;
+            let tail = (centre - (left + w / 2.0)).clamp(-room.max(0.0), room.max(0.0)).round();
+            let tail = if tail.abs() < 2.0 { 0 } else { tail as i32 };
+            if self.label_for.as_ref() != Some(&(name.clone(), tail)) {
+                self.draw_label(&name, tail as f32)?;
+                self.label_for = Some((name, tail));
+            }
+            let grown = m.icon * (1.0 + (m.peak - 1.0) * self.amount.value.clamp(0.0, 1.0));
+            let body_top = glass_top + (m.top + m.icon - grown * (1.0 + BODY) / 2.0) * s;
+            let tip = (body_top - TIP_OVER_ICON * s).min(glass_top - TIP_OVER_GLASS * s);
+            self.label.SetOffset(Vector3 { X: left, Y: (tip - (LABEL_H + TAIL_H) * s).round(), Z: 0.0 })?;
+            self.label_alpha = 1.0;
         }
-        let spot = self.spots[i];
-        let t = &self.tiles[i];
-        let margin = (1.0 - BODY) / 2.0 * t.icon.Size()?.Y;
-        let icon_top = t.icon.Offset()?.Y + margin + t.bounce.as_ref().map(|b| b.height()).unwrap_or(0.0) * s;
-        let size = self.label.Size()?;
-        let x = (spot.left + spot.width / 2.0 - size.X / 2.0).clamp(0.0, (self.size.0 - size.X).max(0.0));
-        let grown = ICON * (1.0 + (MAGNIFY - 1.0) * self.amount.value.clamp(0.0, 1.0));
-        let resting_top = self.glass_top() + (ICON_TOP + ICON) * s - grown * (1.0 + BODY) / 2.0 * s;
-        let y = icon_top.min(resting_top) - LABEL_GAP * s - size.Y;
-        self.label.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0.0 })?;
-        self.label.SetIsVisible(true)
+        let alpha = self.label_alpha * here;
+        self.label.SetOpacity(alpha)?;
+        self.label.SetIsVisible(alpha > 0.0)
     }
 
-    fn draw_label(&mut self, name: &str) -> Result<()> {
+    fn label_text(&self, name: &str) -> Result<(IDWriteTextLayout, f32)> {
+        let f = self.kit.format(LABEL_SIZE * self.scale, DWRITE_FONT_WEIGHT_REGULAR)?;
+        let (l, w) = self.kit.text(name, &f, 420.0 * self.scale, LABEL_H * self.scale)?;
+        Ok((l, w.min(420.0 * self.scale)))
+    }
+
+    fn draw_label(&mut self, name: &str, tail: f32) -> Result<()> {
         let s = self.scale;
-        let text: Vec<u16> = name.encode_utf16().collect();
-        let format = unsafe {
-            let f = self.dwrite.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, LABEL_SIZE * s, w!(""))?;
-            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            f
-        };
-        let layout = unsafe { self.dwrite.CreateTextLayout(&text, &format, 2000.0 * s, LABEL_H * s)? };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        unsafe { layout.GetMetrics(&mut m)? };
-        let (w, h) = ((m.widthIncludingTrailingWhitespace + 2.0 * LABEL_PAD * s).ceil(), (LABEL_H * s).ceil());
-        let surf = surface(&self.graphics, w, h)?;
-        let p = self.palette;
-        paint(&surf, |dc| unsafe {
-            let r = LABEL_RADIUS * s;
-            let shape = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, radiusX: r, radiusY: r };
-            let fill = if p.dark { rgba(0.13, 0.13, 0.14, 0.86) } else { rgba(0.97, 0.97, 0.98, 0.92) };
-            dc.FillRoundedRectangle(&shape, &dc.CreateSolidColorBrush(&fill, None)?);
-            let edge = if p.dark { rgba(1.0, 1.0, 1.0, 0.16) } else { rgba(0.0, 0.0, 0.0, 0.12) };
-            dc.DrawRoundedRectangle(&shape, &dc.CreateSolidColorBrush(&edge, None)?, 1.0, None);
-            let ink = dc.CreateSolidColorBrush(&p.label, None)?;
-            dc.DrawTextLayout(D2D_POINT_2F { x: LABEL_PAD * s, y: 0.0 }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            Ok(())
-        })?;
-        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surf)?;
-        brush.SetStretch(CompositionStretch::None)?;
-        brush.SetHorizontalAlignmentRatio(0.0)?;
-        brush.SetVerticalAlignmentRatio(0.0)?;
-        self.label.SetBrush(&brush)?;
-        self.label.SetSize(Vector2 { X: w, Y: h })
+        let (layout, tw) = self.label_text(name)?;
+        let w = (tw + 2.0 * LABEL_PAD * s).ceil();
+        let surf = label(&self.kit, &self.palette, &layout, w, tail, s)?;
+        self.label.SetBrush(&self.kit.picture(&surf)?)?;
+        self.label.SetSize(Vector2 { X: w, Y: ((LABEL_H + TAIL_H) * s).ceil() })
+    }
+}
+
+/// A name in its capsule, tail in the middle: (picture, width, height) px.
+pub fn name_tag(kit: &Kit, p: &Palette, name: &str, s: f32) -> Result<(CompositionDrawingSurface, f32, f32)> {
+    let f = kit.format(LABEL_SIZE * s, DWRITE_FONT_WEIGHT_REGULAR)?;
+    let (layout, tw) = kit.text(name, &f, 420.0 * s, LABEL_H * s)?;
+    let w = (tw + 2.0 * LABEL_PAD * s).ceil();
+    Ok((label(kit, p, &layout, w, 0.0, s)?, w, ((LABEL_H + TAIL_H) * s).ceil()))
+}
+
+/// A name in a capsule `w` px wide, its tail `tail` px off the middle.
+fn label(kit: &Kit, p: &Palette, layout: &IDWriteTextLayout, w: f32, tail: f32, s: f32) -> Result<CompositionDrawingSurface> {
+    let surf = kit.surface(w, ((LABEL_H + TAIL_H) * s).ceil())?;
+    paint(&surf, |dc| unsafe {
+        // Half a px in, for the hairline around it.
+        let e = 0.5;
+        let (l, t, r, b) = (e, e, w - e, LABEL_H * s - e);
+        let radius = (b - t) / 2.0;
+        let cx = w / 2.0 + tail;
+        let (tw, tip) = (TAIL_W * s, (LABEL_H + TAIL_H) * s - 1.0);
+        let factory = dc.GetFactory()?;
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let p2 = |x: f32, y: f32| D2D_POINT_2F { x, y };
+        let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT { point: D2D_POINT_2F { x, y }, size: D2D_SIZE_F { width: radius, height: radius }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL };
+        sink.BeginFigure(p2(l + radius, t), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(p2(r - radius, t));
+        sink.AddArc(&arc(r - radius, b));
+        sink.AddLine(p2(cx + tw, b));
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p2(cx + tw * 0.45, b), point2: p2(cx + tw * 0.3, tip), point3: p2(cx, tip) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p2(cx - tw * 0.3, tip), point2: p2(cx - tw * 0.45, b), point3: p2(cx - tw, b) });
+        sink.AddLine(p2(l + radius, b));
+        sink.AddArc(&arc(l + radius, t));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        let fill = if p.dark { rgba(0.13, 0.13, 0.14, 0.86) } else { rgba(0.97, 0.97, 0.98, 0.92) };
+        dc.FillGeometry(&path, &dc.CreateSolidColorBrush(&fill, None)?, None);
+        let edge = if p.dark { rgba(1.0, 1.0, 1.0, 0.16) } else { rgba(0.0, 0.0, 0.0, 0.12) };
+        dc.DrawGeometry(&path, &dc.CreateSolidColorBrush(&edge, None)?, 1.0, None);
+        let ink = dc.CreateSolidColorBrush(&p.label, None)?;
+        dc.DrawTextLayout(D2D_POINT_2F { x: LABEL_PAD * s, y: 0.0 }, layout, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        Ok(())
+    })?;
+    Ok(surf)
+}
+
+/// A tile's room at rest, and how much of it is an icon that grows.
+fn room(t: &Tile, m: &Metrics) -> (f32, f32) {
+    let p = t.presence.value.clamp(0.0, 1.2);
+    match t.info.kind {
+        Kind::Divider => (m.divider * p, 0.0),
+        _ => (m.pitch * p, m.icon * p),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mac() -> Metrics {
+        Metrics::new(64.0, 1.2)
+    }
+
+    fn apps(n: usize) -> Vec<(f32, f32)> {
+        vec![(mac().pitch, mac().icon); n]
+    }
+
+    #[test]
+    fn measures_match_the_recorded_mac() {
+        let m = mac();
+        let body = m.icon * BODY;
+        assert!((body - 50.5).abs() < 2.0, "icon {body}");
+        assert!((m.pitch - body - 18.0).abs() < 2.0, "space between icons");
+        // The same room around the icons on every side.
+        let above = m.top + (m.icon - body) / 2.0;
+        let below = m.height - m.top - m.icon + (m.icon - body) / 2.0;
+        let end = m.pad_x + (m.pitch - body) / 2.0;
+        for v in [above, below, end] {
+            assert!((15.0..=16.5).contains(&v), "{above} {below} {end}");
+        }
+        // Between neighbours' centres when both are fully grown: 60.7 x 1.2 + 8.7.
+        assert!((m.icon * 1.2 + (m.pitch - m.icon) - 81.5).abs() < 1.0);
+    }
 
     #[test]
     fn icons_land_on_the_grid() {
@@ -1090,50 +1458,72 @@ mod tests {
         }
         let (from, to) = on_grid(&px, 16, 100.0);
         assert_eq!((from.left, from.top, from.right, from.bottom), (3.0, 3.0, 9.0, 13.0));
-        assert!((to.bottom - to.top - 82.0).abs() < 1e-3);
+        assert!((to.bottom - to.top - 100.0 * BODY).abs() < 1e-3);
         assert!(((to.left + to.right) / 2.0 - 50.0).abs() < 1e-3);
         assert!(((to.top + to.bottom) / 2.0 - 50.0).abs() < 1e-3);
     }
 
     #[test]
     fn growth_is_a_bell() {
-        assert!((growth(0.0, 1.0) - MAGNIFY).abs() < 1e-5);
-        assert!((growth(TILE * REACH, 1.0) - 1.0).abs() < 1e-5);
-        assert!(growth(TILE, 1.0) < growth(TILE * 0.5, 1.0));
-        assert_eq!(growth(0.0, 0.0), 1.0);
+        let m = mac();
+        assert!((growth(0.0, &m, 1.0) - m.peak).abs() < 1e-5);
+        assert!((growth(m.pitch * REACH, &m, 1.0) - 1.0).abs() < 1e-5);
+        assert!(growth(m.pitch, &m, 1.0) < growth(m.pitch * 0.5, &m, 1.0));
+        assert_eq!(growth(0.0, &m, 0.0), 1.0);
     }
 
     #[test]
     fn the_pointed_at_spot_stays_under_the_pointer() {
-        let widths = vec![TILE; 9];
-        let grows = vec![true; 9];
-        for pointer in [PAD_X + 10.0, PAD_X + 4.5 * TILE, PAD_X + 7.2 * TILE] {
-            let (tiles, _, _) = lay_out(&widths, &grows, pointer, 1.0);
+        let m = mac();
+        for pointer in [m.pad_x + 10.0, m.pad_x + 4.5 * m.pitch, m.pad_x + 7.2 * m.pitch] {
+            let (tiles, _, _) = lay_out(&apps(9), &m, pointer, 1.0);
             // The tile under the pointer, at rest and grown.
-            let i = ((pointer - PAD_X) / TILE) as usize;
-            let frac = (pointer - PAD_X - i as f32 * TILE) / TILE;
+            let i = ((pointer - m.pad_x) / m.pitch) as usize;
+            let frac = (pointer - m.pad_x - i as f32 * m.pitch) / m.pitch;
             let (l, w, _) = tiles[i];
             assert!((l + w * frac - pointer).abs() < 0.01, "pointer {pointer}: {} vs {pointer}", l + w * frac);
         }
     }
 
     #[test]
+    fn only_the_icons_grow_not_the_gaps() {
+        let m = mac();
+        let (tiles, _, _) = lay_out(&apps(9), &m, m.pad_x + 4.5 * m.pitch, 1.0);
+        for (_, w, s) in tiles {
+            assert!((w - m.icon * s - (m.pitch - m.icon)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn at_rest_nothing_moves() {
-        let widths = vec![TILE, TILE, DIVIDER_W, TILE];
-        let grows = vec![true, true, false, true];
-        let (tiles, left, right) = lay_out(&widths, &grows, 30.0, 0.0);
+        let m = mac();
+        let row = [apps(2), vec![(m.divider, 0.0)], apps(1)].concat();
+        let (tiles, left, right) = lay_out(&row, &m, 30.0, 0.0);
         assert_eq!(left, 0.0);
-        assert!((right - (2.0 * PAD_X + 3.0 * TILE + DIVIDER_W)).abs() < 1e-4);
-        assert!((tiles[3].0 - (PAD_X + 2.0 * TILE + DIVIDER_W)).abs() < 1e-4);
+        assert!((right - (2.0 * m.pad_x + 3.0 * m.pitch + m.divider)).abs() < 1e-3);
+        assert!((tiles[3].0 - (m.pad_x + 2.0 * m.pitch + m.divider)).abs() < 1e-3);
     }
 
     #[test]
     fn the_glass_widens_on_both_sides() {
-        let widths = vec![TILE; 9];
-        let grows = vec![true; 9];
-        let (_, left, right) = lay_out(&widths, &grows, PAD_X + 4.5 * TILE, 1.0);
-        let rest = 2.0 * PAD_X + 9.0 * TILE;
-        assert!(left < -10.0 && right > rest + 10.0);
+        let m = mac();
+        let (_, left, right) = lay_out(&apps(9), &m, m.pad_x + 4.5 * m.pitch, 1.0);
+        let rest = 2.0 * m.pad_x + 9.0 * m.pitch;
+        assert!(left < -5.0 && right > rest + 5.0);
         assert!(((-left) - (right - rest)).abs() < 1.0, "centred pointer grows evenly");
+    }
+
+    #[test]
+    fn the_slide_takes_the_macs_time_and_turns_back() {
+        let mut s = Slide { from: 0.0, to: 0.0, t: 0.0, len: 0.0 };
+        s.go(1.0, true);
+        assert!((s.len - SLIDE_S).abs() < 1e-6);
+        s.t = SLIDE_S / 2.0;
+        assert!((s.at() - 0.5).abs() < 0.01);
+        // Turned back halfway: from where it is, in half the time.
+        s.go(0.0, true);
+        assert!((s.at() - 0.5).abs() < 0.01 && (s.len - SLIDE_S / 2.0).abs() < 0.005);
+        s.t = s.len;
+        assert_eq!(s.at(), 0.0);
     }
 }

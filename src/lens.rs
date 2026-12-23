@@ -398,6 +398,17 @@ impl Lens {
         }
     }
 
+    /// Let go of any frame waiting: it's from before the glass was hidden.
+    /// The next one is drawn whatever changed.
+    pub fn forget_frames(&mut self) {
+        if let Some(pool) = self.capture.as_ref().and_then(|c| c.pool.as_ref()) {
+            while let Ok(old) = pool.TryGetNextFrame() {
+                let _ = old.Close();
+            }
+        }
+        self.invalidate();
+    }
+
     /// Where the glass's own window draws (desktop px).
     pub fn own(&mut self, area: Option<RECT>) {
         self.own = area;

@@ -10,7 +10,7 @@
 use crate::index::{take_string, Icon, Item, Kind, SETTINGS_APP};
 use std::collections::HashMap;
 use windows::core::{ComInterface, GUID, HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::CLSIDFromString;
@@ -61,6 +61,12 @@ impl Pin {
     /// The program, from what's known or from a path-like app id.
     pub fn program(&self) -> Option<String> {
         self.program.clone().or_else(|| self.app.as_deref().and_then(id_to_path)).map(|p| p.to_lowercase())
+    }
+
+    /// Its program or shortcut as a file, for showing it in Explorer.
+    pub fn file(&self) -> Option<String> {
+        let id = self.app.as_deref().and_then(id_to_path);
+        self.program.clone().or(id).or_else(|| self.path.clone()).filter(|f| looks_like_path(f))
     }
 
     fn from_item(item: &Item) -> Pin {
@@ -241,6 +247,38 @@ pub fn bring_forward(wins: &[HWND]) {
         if !SetForegroundWindow(target).as_bool() || GetForegroundWindow() != target {
             SwitchToThisWindow(target, true);
         }
+    }
+}
+
+/// A window's title.
+pub fn title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Every one of an app's windows open and in front.
+pub fn show_all(wins: &[HWND]) {
+    unsafe {
+        for &w in wins.iter().rev().filter(|w| IsIconic(**w).as_bool()) {
+            ShowWindowAsync(w, SW_RESTORE);
+        }
+    }
+    bring_forward(wins);
+}
+
+/// Put an app's windows away (the nearest Windows has to a Mac's Hide).
+pub fn minimize(wins: &[HWND]) {
+    for &w in wins {
+        unsafe { ShowWindowAsync(w, SW_MINIMIZE) };
+    }
+}
+
+/// Ask an app to quit by closing its windows, as clicking each one's close
+/// button does: it can still ask about unsaved work.
+pub fn quit(wins: &[HWND]) {
+    for &w in wins {
+        unsafe { PostMessageW(w, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
 

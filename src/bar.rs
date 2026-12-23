@@ -226,6 +226,11 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 }
 
 impl Palette {
+    /// The chosen row's colour: the accent.
+    pub fn highlight(&self) -> D2D1_COLOR_F {
+        self.highlight
+    }
+
     /// Apple's label colours for dark and light appearance; the caret,
     /// text selection and the chosen result take the Windows accent colour,
     /// as macOS takes its own.
