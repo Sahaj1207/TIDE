@@ -72,6 +72,7 @@ mod taskbar;
 mod tasks;
 mod text;
 mod timer;
+mod welcome;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -116,6 +117,8 @@ const WM_SNAP: u32 = WM_APP + 15;
 const WM_AFTER: u32 = WM_APP + 16;
 /// Something was copied.
 const WM_CLIPS: u32 = WM_APP + 17;
+/// Show the welcome: wparam 1 at the first start.
+const WM_WELCOME: u32 = WM_APP + 18;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The PC's own values are looked at again after this long.
 const VALUES_AFTER_S: u64 = 20;
@@ -324,6 +327,7 @@ fn repaint() {
     let light = with_app(|app| app.stage.as_ref().map(|s| s.light)).flatten();
     let now = palette(light);
     banner::set_palette(now);
+    welcome::set_palette(now);
     with_app(|app| {
         let _ = app.bar.set_palette(now);
         if app.state == State::Shown {
@@ -349,6 +353,7 @@ fn choose_glass() {
     menubar::set_liquid(on);
     control::set_liquid(on);
     banner::set_liquid(on);
+    welcome::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
 
@@ -1907,6 +1912,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_WELCOME => {
+            welcome::open(wparam.0 == 1);
+            LRESULT(0)
+        }
         WM_AFTER => {
             if let Some((Some(After::Do(act)), front, staged)) = with_app(|app| (app.after.take(), app.previous, app.stage.is_some())) {
                 commands::run(act, front, staged);
@@ -2321,12 +2330,29 @@ fn send_to_running(args: &[String]) -> bool {
             return true;
         }
         if hwnd.0 == 0 {
+            // Nothing to quit; a copy that was stopped may have left the
+            // taskbar put away.
+            if args.iter().any(|a| a == "--quit") {
+                if std::env::var_os("TIDE_ON_STAGE").is_none() {
+                    taskbar::restore();
+                }
+                return true;
+            }
             return false;
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
         if args.iter().any(|a| a == "--quit") {
+            use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+            // Until it has gone, so its files can be replaced.
+            let mut id = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut id));
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, id);
             post(hwnd, WM_QUIT_TIDE);
+            if let Ok(p) = process {
+                WaitForSingleObject(p, 5000);
+                CloseHandle(p);
+            }
         } else if args.iter().any(|a| a == "--hide") {
             PostMessageW(hwnd, WM_CLOSE_BAR, WPARAM(1), LPARAM(0));
         } else if args.iter().any(|a| a == "--show") {
@@ -2350,6 +2376,8 @@ fn send_to_running(args: &[String]) -> bool {
             if control.0 != 0 {
                 PostMessageW(control, control::WM_CONTROL_TOGGLE, WPARAM(0), LPARAM(0));
             }
+        } else if args.iter().any(|a| a == "--welcome") {
+            PostMessageW(hwnd, WM_WELCOME, WPARAM(arg("--welcome").is_some_and(|v| v == "new") as usize), LPARAM(0));
         } else if args.iter().any(|a| a == "--overview") {
             post(hwnd, WM_OVERVIEW);
         } else if let Some(n) = arg("--place") {
@@ -2406,6 +2434,8 @@ fn main() -> windows::core::Result<()> {
     if send_to_running(&args) {
         return Ok(());
     }
+    // Before anything of TIDE's is kept.
+    let greet = (!welcome::seen()).then(welcome::brand_new);
     let stage_mode = args.iter().any(|a| a == "--stage");
     let light = args.iter().any(|a| a == "--light");
     let bench: Option<u32> = args.iter().position(|a| a == "--bench").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
@@ -2542,6 +2572,7 @@ fn main() -> windows::core::Result<()> {
                 control::start(&kit, dock_palette, dock_stage.clone())?;
                 overview::start(&kit, dock_palette, dock_stage.clone());
                 banner::start(&kit, dock_palette, dock_stage.clone());
+                welcome::start(&kit, dock_palette, dock_stage.clone());
                 if let Some(s) = &dock_stage {
                     snap::pretend(s.area);
                 }
@@ -2553,6 +2584,14 @@ fn main() -> windows::core::Result<()> {
                 Ok(()) => {
                     if let Some(g) = going.as_mut() {
                         g.keep();
+                    }
+                    if let (Some(new), false) = (greet, stage_mode) {
+                        // Once the desktop is quiet.
+                        let main = hwnd.0;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                            PostMessageW(HWND(main), WM_WELCOME, WPARAM(new as usize), LPARAM(0));
+                        });
                     }
                     info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb());
                 }

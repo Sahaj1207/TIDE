@@ -37,6 +37,7 @@ pub enum Do {
     LogOut,
     EmptyBin,
     Settings,
+    Welcome,
     /// Seconds, and what it's for.
     Timer(u32, String),
     StopTimer,
@@ -184,6 +185,7 @@ pub fn all(s: &State) -> Vec<Command> {
     add("Notifications", &["notification center", "calendar"], "nc", Sign::Bell, 3, Do::Notifications);
     add("Empty the Recycle Bin", &["trash", "delete"], "eb", Sign::Bin, 3, Do::EmptyBin);
     add("TIDE Settings", &["preferences", "dock settings", "menu bar settings"], "ts", Sign::Gear, 3, Do::Settings);
+    add("Welcome to TIDE", &["help", "getting started", "about tide", "introduction", "tips"], "wt", Sign::Bell, 3, Do::Welcome);
     add("Lock Screen", &["lock pc"], "ls", Sign::Lock, 3, Do::Lock);
     add("Sleep", &["suspend", "stand by"], "sl", Sign::Moon, 3, Do::Sleep);
     add("Restart\u{2026}", &["reboot"], "re", Sign::Restart, 3, Do::Restart);
@@ -423,6 +425,7 @@ pub fn run(act: Do, front: windows::Win32::Foundation::HWND, staged: bool) {
         Do::Overview => crate::overview::open(None),
         Do::Controls => crate::control::open(),
         Do::Settings => crate::settings::open(crate::settings::GENERAL),
+        Do::Welcome => crate::welcome::open(false),
         Do::Dark(on) => system::ask(Ask::Dark(on)),
         Do::Volume(v) => system::ask(Ask::Volume(v as f32 / 100.0)),
         Do::Louder(by) => system::ask(Ask::Volume((now.volume.unwrap_or(0.5) + by as f32 / 100.0).clamp(0.0, 1.0))),

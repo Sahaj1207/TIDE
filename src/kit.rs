@@ -225,6 +225,65 @@ pub fn settings_icon(dc: &ID2D1DeviceContext, size: f32) -> Result<()> {
     Ok(())
 }
 
+/// TIDE's own icon: a full moon over a rising sea.
+pub fn tide_icon(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32) -> Result<()> {
+    unsafe {
+        tile(dc, x, y, size, rgba(0.055, 0.110, 0.360, 1.0), rgba(0.170, 0.440, 0.930, 1.0))?;
+        let at = |u: f32, v: f32| D2D_POINT_2F { x: x + u * size, y: y + v * size };
+        let factory: ID2D1Factory = dc.GetFactory()?;
+        let r = size * 0.225;
+        let whole = factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }, radiusX: r, radiusY: r })?;
+        let inside = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size },
+            geometricMask: std::mem::ManuallyDrop::new(Some(whole.cast()?)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        dc.PushLayer2(&inside, None);
+        let drawn = (|| -> Result<()> {
+            // The moon, with its glow.
+            let moon = at(0.5, 0.405);
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.80, 0.92, 1.0, 0.75) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rgba(0.60, 0.82, 1.0, 0.22) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.60, 0.82, 1.0, 0.0) },
+            ];
+            let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let glow = dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: moon, gradientOriginOffset: D2D_POINT_2F::default(), radiusX: size * 0.44, radiusY: size * 0.44 }, None, &stops)?;
+            dc.FillEllipse(&D2D1_ELLIPSE { point: moon, radiusX: size * 0.44, radiusY: size * 0.44 }, &glow);
+            let white = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+            dc.FillEllipse(&D2D1_ELLIPSE { point: moon, radiusX: size * 0.215, radiusY: size * 0.215 }, &white);
+            // Three waves, the nearest the brightest.
+            for (level, high, from, colour) in [(0.520f32, 0.055f32, -0.10f32, rgba(0.33, 0.66, 1.0, 0.62)), (0.645, 0.060, -0.38, rgba(0.30, 0.74, 1.0, 0.85)), (0.780, 0.062, -0.02, rgba(0.62, 0.92, 1.0, 1.0))] {
+                let path = factory.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                sink.BeginFigure(at(from, level), D2D1_FIGURE_BEGIN_FILLED);
+                let mut u = from;
+                let half = 0.31;
+                let mut up = true;
+                while u < 1.1 {
+                    let d = if up { -high } else { high };
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(u + half * 0.36, level + d), point2: at(u + half * 0.64, level + d), point3: at(u + half, level) });
+                    u += half;
+                    up = !up;
+                }
+                sink.AddLine(at(u, 1.1));
+                sink.AddLine(at(from, 1.1));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                dc.FillGeometry(&path, &dc.CreateSolidColorBrush(&colour, None)?, None);
+            }
+            Ok(())
+        })();
+        dc.PopLayer();
+        drop(std::mem::ManuallyDrop::into_inner(inside.geometricMask));
+        drawn
+    }
+}
+
 /// An icon's tile, `size` px at (x, y), from `top` to `bottom` colour.
 pub fn tile(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32, top: D2D1_COLOR_F, bottom: D2D1_COLOR_F) -> Result<()> {
     unsafe {
@@ -287,7 +346,7 @@ pub fn save_picture(kit: &Kit, w: u32, h: u32, name: &str, f: impl FnOnce(&ID2D1
 
 #[cfg(test)]
 mod tests {
-    use super::{ease_in_out, ShadowShape};
+    use super::{ease_in_out, save_picture, tide_icon, Kit, ShadowShape};
 
     #[test]
     fn a_shadow_is_drawn_again_only_when_its_shape_changed() {
@@ -304,5 +363,21 @@ mod tests {
         assert!((ease_in_out(0.5) - 0.5).abs() < 1e-3);
         assert!(ease_in_out(0.2) < 0.1 && ease_in_out(0.8) > 0.9);
         assert!((ease_in_out(0.3) + ease_in_out(0.7) - 1.0).abs() < 1e-3);
+    }
+
+    /// `cargo test pictures_of_the_icon -- --ignored`: TIDE's icon at every
+    /// size, for assets/tide.ico (setup/icon.py).
+    #[test]
+    #[ignore]
+    fn pictures_of_the_icon() {
+        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA }).unwrap() };
+        let kit = Kit::new(&crate::lens::create_device().unwrap()).unwrap();
+        for n in [16u32, 20, 24, 32, 40, 48, 64, 128, 256, 512, 1024] {
+            // A little room around it, as Windows' own icons have.
+            let edge = if n < 32 { 0.0 } else { (n as f32 / 32.0).round() };
+            save_picture(&kit, n, n, &format!("icon-{n}"), |dc| tide_icon(dc, edge, edge, n as f32 - 2.0 * edge)).unwrap();
+        }
+        std::process::exit(0);
     }
 }

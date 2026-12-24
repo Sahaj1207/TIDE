@@ -5,7 +5,7 @@
 use crate::tasks;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 /// The first version that listens.
@@ -13,10 +13,13 @@ const SINCE: (u16, u16) = (3, 3);
 /// Looked at again after this long: it may have been started or updated.
 const FRESH: Duration = Duration::from_secs(20);
 
-static SEEN: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+/// Its program, and its app id where it's a Store-style package.
+type Found = (String, Option<String>);
+
+static SEEN: Mutex<Option<(Instant, Option<Found>)>> = Mutex::new(None);
 
 /// The running FLOAT's program, if it can be told things.
-fn program() -> Option<String> {
+fn program() -> Option<Found> {
     // The stage has only what TIDE itself does.
     if crate::on_stage() {
         return None;
@@ -27,8 +30,8 @@ fn program() -> Option<String> {
     }
     let found = (|| {
         let hwnd = unsafe { FindWindowW(PCWSTR::null(), w!("FLOAT")) };
-        let exe = tasks::facts_of(hwnd)?.0;
-        (tasks::version(&exe)? >= SINCE).then_some(exe)
+        let (exe, id) = tasks::facts_of(hwnd)?;
+        (tasks::version(&exe)? >= SINCE).then_some((exe, id))
     })();
     *seen = Some((Instant::now(), found.clone()));
     found
@@ -66,16 +69,35 @@ fn quoted(s: &str) -> String {
 }
 
 /// False: it isn't there to take it.
+fn tell(params: String) -> bool {
+    match program() {
+        // A package's program can't just be started: Windows is asked to.
+        Some((_, Some(id))) => {
+            std::thread::spawn(move || unsafe {
+                use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+                use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, AO_NONE};
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let done = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL).and_then(|m: IApplicationActivationManager| m.ActivateApplication(&HSTRING::from(id), &HSTRING::from(params), AO_NONE));
+                if let Err(e) = done {
+                    crate::elog!("float: {}", e.message());
+                }
+            });
+            true
+        }
+        Some((exe, None)) => {
+            crate::launch_with(exe, params);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn timer(secs: u32, label: &str) -> bool {
-    let Some(exe) = program() else { return false };
-    crate::launch_with(exe, format!("--timer {secs} {}", quoted(label)));
-    true
+    tell(format!("--timer {secs} {}", quoted(label)))
 }
 
 pub fn note(text: &str) -> bool {
-    let Some(exe) = program() else { return false };
-    crate::launch_with(exe, format!("--note {}", quoted(text)));
-    true
+    tell(format!("--note {}", quoted(text)))
 }
 
 #[cfg(test)]
