@@ -50,6 +50,8 @@ pub struct Prefs {
     pub snap: bool,
     /// Windows put in place keep a margin around them.
     pub gaps: bool,
+    /// How long what's copied is kept: see `CLIPS`.
+    pub clips: u8,
 }
 
 pub const SIZE: (f32, f32) = (32.0, 112.0);
@@ -69,10 +71,13 @@ pub const OVERVIEW: [&str; 3] = ["Ctrl+Win+\u{2191}", "Ctrl+\u{2191}", "None"];
 /// The corner that does.
 pub const CORNER: [&str; 5] = ["Off", "Top left", "Top right", "Bottom left", "Bottom right"];
 
+/// How long Search's Clipboard view keeps things.
+pub const CLIPS: [&str; 4] = ["Off", "30 minutes", "8 hours", "7 days"];
+
 /// Every setting's name, as in the file and `tide --set NAME VALUE`.
-pub const NAMES: [&str; 24] = [
+pub const NAMES: [&str; 25] = [
     "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
-    "overview", "corner", "snap", "gaps",
+    "overview", "corner", "snap", "gaps", "clips",
 ];
 
 impl Default for Prefs {
@@ -102,6 +107,7 @@ impl Default for Prefs {
             corner: 0,
             snap: true,
             gaps: true,
+            clips: 0,
         }
     }
 }
@@ -135,6 +141,7 @@ impl Prefs {
             "corner" => self.corner as f32,
             "snap" => b(self.snap),
             "gaps" => b(self.gaps),
+            "clips" => self.clips as f32,
             _ => 0.0,
         }
     }
@@ -153,7 +160,7 @@ impl Prefs {
             "peak" => self.peak = within(PEAK),
             "wait" => self.wait = within(WAIT),
             "tint" => self.tint = within(TINT),
-            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" | "overview" | "corner" => {
+            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" | "overview" | "corner" | "clips" => {
                 let (place, list): (&mut u8, &[&str]) = match name {
                     "attention" => (&mut self.attention, &ATTENTION),
                     "clock" => (&mut self.clock, &CLOCK),
@@ -162,6 +169,7 @@ impl Prefs {
                     "look" => (&mut self.look, &LOOK),
                     "overview" => (&mut self.overview, &OVERVIEW),
                     "corner" => (&mut self.corner, &CORNER),
+                    "clips" => (&mut self.clips, &CLIPS),
                     _ => (&mut self.shortcut, &SHORTCUT),
                 };
                 match one_of(list) {

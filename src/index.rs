@@ -9,6 +9,7 @@
 use crate::rank::{fold, Name};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{ComInterface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
@@ -65,6 +66,10 @@ pub enum Icon {
     Item(String),
     /// TIDE Settings': drawn, not loaded (`kit::settings_icon`).
     Own,
+    /// One of TIDE's own pictures: drawn too (`signs::icon`).
+    Sign(crate::signs::Sign),
+    /// A copied picture (`clips::picture`).
+    Clip(u64),
 }
 
 pub const SETTINGS_APP: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
@@ -92,7 +97,13 @@ impl Worker {
     pub fn start(hwnd: HWND, index_msg: u32, icon_msg: u32) -> Worker {
         let (tx, rx) = channel();
         let h = hwnd.0;
-        std::thread::spawn(move || work(HWND(h), index_msg, icon_msg, rx));
+        // Some icons take a while (a Store app's, most of all): the others
+        // needn't wait for them.
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..3 {
+            let rx = rx.clone();
+            std::thread::spawn(move || work(HWND(h), index_msg, icon_msg, rx));
+        }
         let w = Worker { jobs: tx };
         w.reindex();
         w
@@ -102,7 +113,7 @@ impl Worker {
     pub fn icons_only(hwnd: HWND, icon_msg: u32) -> Worker {
         let (tx, rx) = channel();
         let h = hwnd.0;
-        std::thread::spawn(move || work(HWND(h), 0, icon_msg, rx));
+        std::thread::spawn(move || work(HWND(h), 0, icon_msg, Arc::new(Mutex::new(rx))));
         Worker { jobs: tx }
     }
 
@@ -115,11 +126,12 @@ impl Worker {
     }
 }
 
-fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Receiver<Job>) {
+fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Arc<Mutex<Receiver<Job>>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    while let Ok(job) = jobs.recv() {
+    let next = || jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+    while let Ok(job) = next() {
         match job {
             Job::Index => {
                 let t = std::time::Instant::now();
@@ -322,7 +334,8 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
         let path = match icon {
             Icon::App(id) => format!("shell:AppsFolder\\{id}"),
             Icon::File(p) | Icon::Item(p) => p.clone(),
-            Icon::Own => return None,
+            Icon::Clip(id) => return crate::clips::picture(*id, size),
+            Icon::Own | Icon::Sign(_) => return None,
         };
         let item: IShellItem = match SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) {
             Ok(i) => i,
@@ -335,8 +348,8 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
         // Apps by their icon; files by a thumbnail where there is one
         // (pictures, PDFs), as Spotlight shows them, else their type's icon.
         let tries: &[SIIGBF] = match icon {
-            Icon::App(_) | Icon::Item(_) | Icon::Own => &[SIIGBF_ICONONLY],
             Icon::File(_) => &[SIIGBF(0), SIIGBF_ICONONLY],
+            _ => &[SIIGBF_ICONONLY],
         };
         tries.iter().find_map(|&flags| image(&factory, size, flags))
     }
@@ -413,6 +426,8 @@ pub struct Usage {
     opened: HashMap<String, (u32, u64)>,
     /// (what was typed, key) -> times
     queries: HashMap<(String, String), u32>,
+    /// key -> the user's own quick key for it
+    quick: HashMap<String, String>,
     dirty: bool,
 }
 
@@ -438,6 +453,9 @@ impl Usage {
                 ["q", query, key, count] => {
                     u.queries.insert((query.to_string(), key.to_string()), count.parse().unwrap_or(1));
                 }
+                ["k", key, quick] => {
+                    u.quick.insert(key.to_string(), quick.to_string());
+                }
                 _ => {}
             }
         }
@@ -454,6 +472,9 @@ impl Usage {
         }
         for ((q, k), c) in &self.queries {
             out.push_str(&format!("q\t{q}\t{k}\t{c}\n"));
+        }
+        for (k, quick) in &self.quick {
+            out.push_str(&format!("k\t{k}\t{quick}\n"));
         }
         let path = usage_path();
         if let Some(dir) = path.parent() {
@@ -474,6 +495,31 @@ impl Usage {
             *self.queries.entry((q, key.to_string())).or_insert(0) += 1;
         }
         self.dirty = true;
+    }
+
+    /// `key` comes first when just `quick` is typed; empty: no longer. One
+    /// quick key means one thing.
+    pub fn set_quick(&mut self, key: &str, quick: &str) {
+        let quick: String = fold(quick.trim()).into_iter().filter(|c| !c.is_control()).collect();
+        self.quick.retain(|k, q| k != key && *q != quick);
+        if !quick.is_empty() {
+            self.quick.insert(key.to_string(), quick);
+        }
+        self.dirty = true;
+    }
+
+    /// The user's quick key for `key`.
+    pub fn quick(&self, key: &str) -> Option<&str> {
+        self.quick.get(key).map(|q| q.as_str())
+    }
+
+    /// What `typed` is the quick key of.
+    pub fn has_quick(&self, typed: &str) -> Option<String> {
+        if self.quick.is_empty() {
+            return None;
+        }
+        let q: String = fold(typed.trim()).into_iter().collect();
+        self.quick.iter().find(|(_, quick)| **quick == q).map(|(k, _)| k.clone())
     }
 
     /// When `key` was last opened (unix seconds) and how often.

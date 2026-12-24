@@ -204,6 +204,7 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             vec![vec![
                 noted("shortcut", "Keyboard shortcut", &note, choice("shortcut", &prefs::SHORTCUT)),
                 noted("files", "Find files and folders too", "By name and contents, from Windows’ own index.", switch("files")),
+                noted("clips", "Clipboard history", "Kept in memory on this PC, never saved or sent. Passwords are left out.", choice("clips", &prefs::CLIPS)),
             ]]
         }
     }

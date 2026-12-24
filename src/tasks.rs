@@ -231,6 +231,57 @@ pub fn program_name(hwnd: HWND) -> Option<String> {
     std::path::Path::new(&exe).file_stem().map(|s| s.to_string_lossy().to_string())
 }
 
+/// A window's program (its whole path, lower case) and its app id, if it
+/// has one.
+pub fn facts_of(hwnd: HWND) -> Option<(String, Option<String>)> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let (exe, id) = process_facts(pid);
+    Some((exe?, id))
+}
+
+/// A program's own facts about itself, from its file.
+fn version_info(exe: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
+    let file = HSTRING::from(exe);
+    unsafe {
+        let n = GetFileVersionInfoSizeW(&file, None);
+        let mut all = vec![0u8; n as usize];
+        (n > 0 && GetFileVersionInfoW(&file, 0, n, all.as_mut_ptr() as *mut _).as_bool()).then_some(all)
+    }
+}
+
+fn version_value(all: &[u8], what: &str) -> Option<(*const u8, u32)> {
+    use windows::Win32::Storage::FileSystem::VerQueryValueW;
+    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+    let ok = unsafe { VerQueryValueW(all.as_ptr() as *const _, &HSTRING::from(what), &mut p, &mut n) }.as_bool();
+    (ok && !p.is_null() && n > 0).then_some((p as *const u8, n))
+}
+
+/// What a program calls itself ("Google Chrome").
+pub fn described(exe: &str) -> Option<String> {
+    let all = version_info(exe)?;
+    let (p, _) = version_value(&all, "\\VarFileInfo\\Translation")?;
+    let (lang, page) = unsafe { (std::ptr::read_unaligned(p as *const u16), std::ptr::read_unaligned(p.add(2) as *const u16)) };
+    let (p, n) = version_value(&all, &format!("\\StringFileInfo\\{lang:04x}{page:04x}\\FileDescription"))?;
+    let units = unsafe { std::slice::from_raw_parts(p as *const u16, n as usize) };
+    let s = String::from_utf16_lossy(units);
+    let s = s.trim_end_matches('\0').trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// A program's version, its first two numbers.
+pub fn version(exe: &str) -> Option<(u16, u16)> {
+    use windows::Win32::Storage::FileSystem::VS_FIXEDFILEINFO;
+    let all = version_info(exe)?;
+    let (p, n) = version_value(&all, "\\")?;
+    if (n as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let v = unsafe { std::ptr::read_unaligned(p as *const VS_FIXEDFILEINFO) }.dwFileVersionMS;
+    Some(((v >> 16) as u16, v as u16))
+}
+
 /// The open app windows, front to back, leaving out TIDE's own.
 pub fn windows() -> Vec<Win> {
     let mut all: Vec<HWND> = Vec::new();
@@ -624,6 +675,14 @@ fn describe(win: &Win, items: &[Item]) -> Pin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_say_what_they_are() {
+        let exe = "C:\\Windows\\explorer.exe";
+        assert_eq!(described(exe).as_deref(), Some("Windows Explorer"));
+        assert!(version(exe).unwrap() >= (6, 0));
+        assert_eq!(version("C:\\Windows\\win.ini"), None);
+    }
 
     fn pin(app: Option<&str>, program: Option<&str>) -> Pin {
         Pin { name: "x".into(), app: app.map(String::from), path: None, program: program.map(String::from) }

@@ -9,14 +9,18 @@
 //!   rim     a hairline edge, only over Windows' blur (Mac glass lights its own)
 //!   content text and icons (Direct2D + DirectWrite)
 //! The caret is its own visual, so it blinks without redrawing anything.
+//! While nothing's typed the bar is shorter and four round buttons have
+//! come off its end like drops, one for each view (apps, files, actions,
+//! clipboard); typing takes them back in.
 //! Both pieces sit in one container that the open and close animations
 //! scale and fade.
 //!
 //! Sizes are logical px (Apple's points), multiplied by the display scale.
 
 use crate::index::{Icon, Pixels};
-use crate::kit::ShadowShape;
-use crate::search::Results;
+use crate::kit::{paint_part, ShadowShape};
+use crate::search::{Results, View, ACROSS};
+use crate::signs::{self, Sign};
 use crate::spring::Spring;
 use crate::text::Field;
 use std::collections::HashMap;
@@ -27,7 +31,7 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -48,7 +52,6 @@ const ICON_X: f32 = BAR_H / 2.0;
 const TEXT_X: f32 = 52.0;
 const TEXT_RIGHT: f32 = 24.0;
 const CARET_W: f32 = 2.0;
-const PLACEHOLDER: &str = "Search";
 
 /// The results panel, under the bar.
 const GAP: f32 = 8.0;
@@ -65,6 +68,26 @@ const ROW_RIGHT: f32 = 20.0;
 const TITLE_SIZE: f32 = 15.0;
 const DETAIL_SIZE: f32 = 13.0;
 const HEADER_SIZE: f32 = 12.0;
+/// The most of a view shown at once; the rest scrolls.
+const VIEW_H: f32 = 452.0;
+/// Apps side by side: a cell's height, its icon and its name's size.
+const CELL_H: f32 = 98.0;
+const CELL_ICON: f32 = 56.0;
+const CELL_SIZE: f32 = 12.0;
+const CELL_RADIUS: f32 = 16.0;
+/// "No Results", in a panel this tall.
+const NOTE_H: f32 = 76.0;
+/// No picture is taller than this, px.
+const TALLEST: f32 = 16000.0;
+
+/// The view buttons: as round as the bar's ends.
+pub const BUDS: usize = View::BUTTONS.len();
+const BUD: f32 = BAR_H;
+/// What the bar gives up for them.
+const BUDS_W: f32 = BUDS as f32 * (BUD + GAP);
+/// The bar draws back and comes out again.
+const BUD_OUT: (f32, f32) = (0.46, 0.76);
+const BUD_IN: (f32, f32) = (0.3, 1.0);
 
 /// How far inside the piece it goes back under (logical px) before a
 /// leaving piece is hidden: past the glass's merge width, so hiding it
@@ -101,9 +124,14 @@ struct Motion {
     /// How far left of its place the card is (negative: under the panel).
     card_slide: Spring,
     highlight_on: bool,
+    highlight_x: Spring,
     highlight_y: Spring,
     /// Which results the highlight is moving over.
     signature: u64,
+    /// How far the list is scrolled, px.
+    scroll: Spring,
+    /// How much of its width the bar has given to the buttons, 0 to 1.
+    buds: Spring,
 }
 
 impl Motion {
@@ -120,20 +148,32 @@ impl Motion {
             card_slide: Spring::new(CARD_SLIDE.0, CARD_SLIDE.1),
             highlight_on: false,
             // Quick and calm, as the selection moves in macOS lists.
+            highlight_x: Spring::new(0.24, 0.86),
             highlight_y: Spring::new(0.24, 0.86),
             signature: 0,
+            scroll: Spring::new(0.22, 1.0),
+            buds: Spring::new(BUD_OUT.0, BUD_OUT.1).fine(),
         }
     }
 
-    fn springs(&mut self) -> [&mut Spring; 5] {
-        [&mut self.panel_grow, &mut self.panel_drop, &mut self.card_grow, &mut self.card_slide, &mut self.highlight_y]
+    fn springs(&mut self) -> [&mut Spring; 8] {
+        [
+            &mut self.panel_grow,
+            &mut self.panel_drop,
+            &mut self.card_grow,
+            &mut self.card_slide,
+            &mut self.highlight_x,
+            &mut self.highlight_y,
+            &mut self.scroll,
+            &mut self.buds,
+        ]
     }
 
     fn moving(&self) -> bool {
         let panel = self.panel_on && (self.panel_grow.moving() || self.panel_drop.moving());
         let card = self.card_on && (self.card_grow.moving() || self.card_slide.moving());
-        let highlight = self.highlight_on && self.panel_on && self.highlight_y.moving();
-        panel || card || highlight
+        let highlight = self.highlight_on && self.panel_on && (self.highlight_x.moving() || self.highlight_y.moving());
+        panel || card || highlight || self.panel_on && self.scroll.moving() || self.buds.moving()
     }
 
     fn step(&mut self, dt: f32) {
@@ -155,6 +195,11 @@ fn highlight_color(p: &Palette) -> Color {
     Color { A: (p.highlight.a * 255.0).round() as u8, ..p.accent }
 }
 
+/// The tallest a plain search gets, points.
+fn usual_h() -> f32 {
+    (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H).max(CARD_MIN_H)
+}
+
 /// Which results these are (titles in order), to tell a new list from a
 /// new selection in the same list.
 fn results_signature(results: &Results) -> u64 {
@@ -163,6 +208,20 @@ fn results_signature(results: &Results) -> u64 {
     for i in 0..results.len() {
         if let Some(hit) = results.hit(i) {
             hit.title.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// All that's drawn of these results, to tell what must be drawn again.
+fn whole_signature(results: &Results) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    results.note.hash(&mut h);
+    for s in &results.sections {
+        (&s.title, s.grid).hash(&mut h);
+        for hit in &s.hits {
+            (&hit.title, &hit.detail, &hit.keys, &hit.icon).hash(&mut h);
         }
     }
     h.finish()
@@ -204,6 +263,8 @@ pub struct Card {
     pub image: Option<(Icon, f32)>,
     /// A text file's first lines, instead of a picture.
     pub text: Option<String>,
+    /// `text` is to be read, not code: the usual letters.
+    pub prose: bool,
     /// A big answer, instead of a picture (the calculator's).
     pub big: Option<String>,
 }
@@ -307,6 +368,12 @@ struct Slab {
     rim_shape: CompositionSpriteShape,
     content: SpriteVisual,
     surface: CompositionDrawingSurface,
+    /// Shows `surface`, which can be larger than the piece.
+    shown: Option<CompositionSurfaceBrush>,
+    /// Its picture stays in the middle, not at the top left.
+    centred: bool,
+    /// The surface was made and nothing is drawn on it yet.
+    blank: bool,
     /// px: width, height, corner radius.
     size: (f32, f32, f32),
 }
@@ -360,14 +427,17 @@ impl Slab {
             rim_shape,
             content,
             surface: surface(g, 8.0, 8.0)?,
+            shown: None,
+            centred: false,
+            blank: true,
             size: (0.0, 0.0, 0.0),
         })
     }
 
     /// Place at (x, y) px in the window, `w` x `h` with corner `radius`.
-    /// The content surface is only made again when `content_h` (its
-    /// height, at least `h`) changes.
-    fn set_rect(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32, content_h: f32) -> Result<()> {
+    /// The content surface is only made again when it must be larger:
+    /// `content` is the size it needs.
+    fn set_rect(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32, content: (f32, f32)) -> Result<()> {
         self.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.shadow_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         if let Some(b) = &self.lens_brush {
@@ -394,21 +464,34 @@ impl Slab {
         self.shadow.SetBlurRadius(42.0 * scale)?;
         self.shadow.SetOffset(Vector3 { X: 0.0, Y: 14.0 * scale, Z: 0.0 })?;
         self.shadow_shape.fit(c, g, &self.shadow, w, h, radius)?;
-        let old = self.size;
         self.size = (w, h, radius);
-        if (old.0 - w).abs() > 0.5 || self.surface_h() < content_h.max(h) - 0.5 {
-            self.surface = surface(g, w, content_h.max(h))?;
-            let brush = c.CreateSurfaceBrushWithSurface(&self.surface)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            brush.SetHorizontalAlignmentRatio(0.0)?;
-            brush.SetVerticalAlignmentRatio(0.0)?;
-            self.content.SetBrush(&brush)?;
+        self.hold(c, g, content)
+    }
+
+    /// Have a surface at least `need` px.
+    fn hold(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, need: (f32, f32)) -> Result<()> {
+        let has = self.surface.Size().unwrap_or_default();
+        if self.shown.is_some() && (has.Width - need.0.ceil()).abs() < 1.5 && has.Height >= need.1 - 0.5 {
+            return Ok(());
         }
+        self.surface = surface(g, need.0, need.1)?;
+        let brush = c.CreateSurfaceBrushWithSurface(&self.surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        let at = if self.centred { 0.5 } else { 0.0 };
+        brush.SetHorizontalAlignmentRatio(at)?;
+        brush.SetVerticalAlignmentRatio(at)?;
+        self.content.SetBrush(&brush)?;
+        self.shown = Some(brush);
+        self.blank = true;
         Ok(())
     }
 
-    fn surface_h(&self) -> f32 {
-        self.surface.Size().map(|s| s.Height).unwrap_or(0.0)
+    /// Show the picture from `y` px down.
+    fn scroll_to(&self, y: f32) -> Result<()> {
+        match &self.shown {
+            Some(b) => b.SetOffset(Vector2 { X: 0.0, Y: -y.round() }),
+            None => Ok(()),
+        }
     }
 
     fn set_glass(&mut self, brush: &CompositionBrush, lens: bool) -> Result<()> {
@@ -444,7 +527,11 @@ struct Fonts {
     fact_label: IDWriteTextFormat,
     fact_value: IDWriteTextFormat,
     mono: IDWriteTextFormat,
+    prose: IDWriteTextFormat,
     big: IDWriteTextFormat,
+    cell: IDWriteTextFormat,
+    key: IDWriteTextFormat,
+    note: IDWriteTextFormat,
 }
 
 fn text_format(dwrite: &IDWriteFactory, family: &HSTRING, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
@@ -479,7 +566,16 @@ impl Fonts {
         unsafe {
             mono.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         }
+        let prose = text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, 12.5 * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        unsafe {
+            prose.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            prose.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
         Ok(Fonts {
+            prose,
+            cell: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, CELL_SIZE * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            key: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_MEDIUM, 11.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            note: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, 14.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             title: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, TITLE_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
             detail: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_REGULAR, DETAIL_SIZE * scale, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             header: text_format(dwrite, &text, DWRITE_FONT_WEIGHT_SEMI_BOLD, HEADER_SIZE * scale, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -493,11 +589,80 @@ impl Fonts {
     }
 }
 
-/// Where one result row is in the panel, px from its top.
-#[derive(Clone, Copy)]
-struct RowSpot {
-    top: f32,
-    bottom: f32,
+/// Where one result is in the list, points from its top left; its
+/// highlight fills this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// A list laid out: each result's place, each heading's, and how tall it is
+/// in all, points.
+#[derive(Clone, Debug, Default)]
+struct Laid {
+    spots: Vec<Spot>,
+    headings: Vec<(String, f32)>,
+    height: f32,
+}
+
+fn lay_out(results: &Results) -> Laid {
+    let mut out = Laid::default();
+    let mut y = PANEL_PAD;
+    let inside = BAR_W - 2.0 * ROW_INSET;
+    for section in results.sections.iter().filter(|s| !s.hits.is_empty()) {
+        out.headings.push((section.title.clone(), y));
+        y += HEADER_H;
+        if section.grid {
+            let w = inside / ACROSS as f32;
+            for i in 0..section.hits.len() {
+                let (row, col) = (i / ACROSS, i % ACROSS);
+                out.spots.push(Spot { x: ROW_INSET + col as f32 * w, y: y + row as f32 * CELL_H, w, h: CELL_H });
+            }
+            y += section.hits.len().div_ceil(ACROSS) as f32 * CELL_H;
+        } else {
+            for _ in &section.hits {
+                out.spots.push(Spot { x: ROW_INSET, y, w: inside, h: ROW_H });
+                y += ROW_H;
+            }
+        }
+    }
+    if out.spots.is_empty() {
+        out.height = if results.note.is_empty() { 0.0 } else { NOTE_H };
+    } else {
+        out.height = y + PANEL_PAD;
+    }
+    out
+}
+
+/// The result `down` (or up) a line from `from`, in the same column if
+/// there is one there.
+fn next_line(spots: &[Spot], from: usize, down: bool) -> usize {
+    let Some(here) = spots.get(from) else { return 0 };
+    let line = if down { spots[from..].iter().find(|s| s.y > here.y + 1.0) } else { spots[..from].iter().rev().find(|s| s.y < here.y - 1.0) };
+    let Some(y) = line.map(|s| s.y) else { return from };
+    let middle = here.x + here.w / 2.0;
+    let far = |s: &Spot| (s.x + s.w / 2.0 - middle).abs();
+    (0..spots.len()).filter(|&i| (spots[i].y - y).abs() < 1.0).min_by(|&a, &b| far(&spots[a]).total_cmp(&far(&spots[b]))).unwrap_or(from)
+}
+
+/// Where a view button is when the bar has given up `out` of the room (0 to
+/// 1): how far off the bar it is, 0 (still inside) to 1. Points.
+fn bud_free(i: usize, out: f32) -> f32 {
+    let end = BAR_W - BUDS_W * out;
+    let right = BAR_W - (BUDS - 1 - i) as f32 * (BUD + GAP);
+    ((right - end) / (BUD + GAP)).clamp(0.0, 1.0)
+}
+
+/// What the field shows besides what's typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub sign: Sign,
+    pub text: String,
+    /// At its right end: the keys that lead there.
+    pub keys: String,
 }
 
 pub struct Bar {
@@ -537,7 +702,17 @@ pub struct Bar {
     highlight: SpriteVisual,
     highlight_brush: CompositionColorBrush,
     highlight_clip: CompositionRoundedRectangleGeometry,
-    rows: Vec<RowSpot>,
+    /// Its width, height and corners, points.
+    highlight_size: (f32, f32, f32),
+    laid: Laid,
+    prompt: Prompt,
+    /// What the panel's picture shows: which results, and which is chosen.
+    drawn: Option<(u64, usize)>,
+    /// Icons that came since.
+    fresh: std::collections::HashSet<Icon>,
+    /// The view buttons, and which is pointed at.
+    buds: Vec<Slab>,
+    hot: Option<usize>,
     /// The preview card's height (logical px), 0 when hidden.
     card_h: f32,
     /// What the card shows now.
@@ -598,6 +773,13 @@ impl Bar {
         card.show(false)?;
         let panel = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
         panel.show(false)?;
+        let mut buds = Vec::new();
+        for _ in 0..BUDS {
+            let mut b = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
+            b.centred = true;
+            b.show(false)?;
+            buds.push(b);
+        }
         let field = Slab::new(&compositor, &graphics, &whole, &shadows, &fallback, &tint_brush, &rim_brush)?;
 
         let highlight = compositor.CreateSpriteVisual()?;
@@ -643,7 +825,13 @@ impl Bar {
             highlight,
             highlight_brush,
             highlight_clip,
-            rows: Vec::new(),
+            highlight_size: (0.0, 0.0, 0.0),
+            laid: Laid::default(),
+            prompt: Prompt { sign: Sign::Search, text: View::All.name().into(), keys: String::new() },
+            drawn: None,
+            fresh: Default::default(),
+            buds,
+            hot: None,
             card_h: 0.0,
             shown_card: None,
             icon_pixels: HashMap::new(),
@@ -666,7 +854,112 @@ impl Bar {
     /// The bar in window px: (left, top, width, height).
     pub fn rect(&self) -> (f32, f32, f32, f32) {
         let s = self.scale;
-        (MARGIN * s, MARGIN * s, BAR_W * s, BAR_H * s)
+        (MARGIN * s, MARGIN * s, (BAR_W - BUDS_W * self.m.buds.value.max(0.0)) * s, BAR_H * s)
+    }
+
+    /// The view buttons showing, window px: (x, y, size). A drop still
+    /// inside the bar isn't listed; one just coming off is smaller.
+    pub fn bud_rects(&self) -> Vec<(usize, f32, f32, f32)> {
+        let s = self.scale;
+        (0..BUDS)
+            .filter_map(|i| {
+                let free = bud_free(i, self.m.buds.value);
+                (free > 0.02).then(|| {
+                    let k = 0.6 + 0.4 * (1.0 - (1.0 - free) * (1.0 - free));
+                    let middle = MARGIN + BAR_W - (BUDS - 1 - i) as f32 * (BUD + GAP) - BUD / 2.0;
+                    let size = BUD * k;
+                    (i, (middle - size / 2.0) * s, (MARGIN + (BUD - size) / 2.0) * s, size * s)
+                })
+            })
+            .collect()
+    }
+
+    /// The view button at (x, y) window px.
+    pub fn bud_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.bud_rects().into_iter().find(|(i, bx, by, size)| {
+            let r = size / 2.0;
+            bud_free(*i, self.m.buds.value) > 0.7 && (x - bx - r).powi(2) + (y - by - r).powi(2) <= r * r
+        })
+        .map(|b| b.0)
+    }
+
+    /// Whether the view buttons are out.
+    pub fn buds_out(&self) -> bool {
+        self.m.buds.target > 0.5
+    }
+
+    /// Let the view buttons come off the bar, or take them back in.
+    pub fn set_buds(&mut self, out: bool) -> Result<()> {
+        if self.buds_out() == out {
+            return Ok(());
+        }
+        let k = if out { BUD_OUT } else { BUD_IN };
+        self.m.buds.tune(k.0, k.1);
+        self.m.buds.target = if out { 1.0 } else { 0.0 };
+        if !self.motion {
+            self.m.settle();
+        }
+        self.apply()
+    }
+
+    /// Point at a view button.
+    pub fn set_hot(&mut self, hot: Option<usize>) -> Result<bool> {
+        if self.hot == hot {
+            return Ok(false);
+        }
+        self.hot = hot;
+        self.draw_buds()?;
+        Ok(true)
+    }
+
+    fn draw_buds(&self) -> Result<()> {
+        let (s, p) = (self.scale, self.palette);
+        for (i, b) in self.buds.iter().enumerate() {
+            let hot = self.hot == Some(i);
+            paint(&b.surface, |dc| unsafe {
+                let middle = BUD * s / 2.0;
+                if hot {
+                    let fill = dc.CreateSolidColorBrush(&p.highlight, None)?;
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: middle, y: middle }, radiusX: middle, radiusY: middle }, &fill);
+                }
+                let ink = dc.CreateSolidColorBrush(&if hot { rgba(1.0, 1.0, 1.0, 1.0) } else { p.label }, None)?;
+                signs::glyph(dc, View::BUTTONS[i].sign(), &ink, middle, middle, s)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// What the field says while it's empty.
+    pub fn set_prompt(&mut self, prompt: Prompt) {
+        self.prompt = prompt;
+    }
+
+    /// The result a line up or down from `from`.
+    pub fn line(&self, from: usize, down: bool) -> usize {
+        next_line(&self.laid.spots, from, down)
+    }
+
+    /// Whether the results stand side by side.
+    pub fn is_grid(&self, at: usize) -> bool {
+        self.laid.spots.get(at).is_some_and(|s| s.h == CELL_H)
+    }
+
+    /// The list moves by `by` points; whether there's more of it to see.
+    pub fn scroll_by(&mut self, by: f32) -> bool {
+        let most = self.most_scroll();
+        if most <= 0.0 {
+            return false;
+        }
+        self.m.scroll.target = (self.m.scroll.target + by * self.scale).clamp(0.0, most);
+        if !self.motion {
+            self.m.settle();
+        }
+        let _ = self.apply();
+        true
+    }
+
+    fn most_scroll(&self) -> f32 {
+        ((self.laid.height - self.panel_h) * self.scale).max(0.0)
     }
 
     /// The results panel in window px, if shown.
@@ -695,14 +988,15 @@ impl Bar {
 
     pub fn set_palette(&mut self, palette: Palette) -> Result<()> {
         self.palette = palette;
+        self.drawn = None;
         self.tint_brush.SetColor(palette.tint)?;
         self.rim_brush.SetColor(palette.rim)?;
         self.caret_brush.SetColor(palette.accent)?;
         self.highlight_brush.SetColor(highlight_color(&palette))?;
-        for slab in [&self.field, &self.panel, &self.card] {
+        for slab in [&self.field, &self.panel, &self.card].into_iter().chain(&self.buds) {
             slab.shadow.SetOpacity(palette.shadow)?;
         }
-        Ok(())
+        self.draw_buds()
     }
 
     /// Lay everything out for a display `scale` (only does work when it changes).
@@ -711,9 +1005,13 @@ impl Bar {
             return Ok(());
         }
         self.scale = scale;
-        let (x, y, w, h) = self.rect();
-        self.whole.SetCenterPoint(Vector3 { X: x + w / 2.0, Y: y + h / 2.0, Z: 0.0 })?;
-        self.field.set_rect(&self.compositor, &self.graphics, x, y, w, h, h / 2.0, scale, h)?;
+        let (m, h) = (MARGIN * scale, BAR_H * scale);
+        self.whole.SetCenterPoint(Vector3 { X: m + BAR_W * scale / 2.0, Y: m + h / 2.0, Z: 0.0 })?;
+        for b in self.buds.iter_mut() {
+            b.set_rect(&self.compositor, &self.graphics, m, m, BUD * scale, BUD * scale, BUD * scale / 2.0, scale, (BUD * scale, BUD * scale))?;
+            b.shadow.SetOpacity(self.palette.shadow)?;
+        }
+        self.draw_buds()?;
         self.field.shadow.SetOpacity(self.palette.shadow)?;
         self.panel.shadow.SetOpacity(self.palette.shadow)?;
         self.card.shadow.SetOpacity(self.palette.shadow)?;
@@ -726,27 +1024,24 @@ impl Bar {
         self.apply()
     }
 
-    /// Paint the glass with Mac glass (brushes for the bar, the panel and
-    /// the card) or Windows' blur (`None`).
-    /// (The fourth brush is for the liquid between pieces.)
-    pub fn set_glass(&mut self, lens: Option<[CompositionBrush; 4]>) -> Result<()> {
-        match &lens {
-            Some([bar, panel, card, liquid]) => {
-                self.field.set_glass(bar, true)?;
-                self.panel.set_glass(panel, true)?;
-                self.card.set_glass(card, true)?;
-                self.liquid.SetBrush(liquid)?;
-                self.liquid.SetIsVisible(true)?;
-            }
-            None => {
-                let fallback = self.fallback.clone();
-                self.field.set_glass(&fallback, false)?;
-                self.panel.set_glass(&fallback, false)?;
-                self.card.set_glass(&fallback, false)?;
-                self.liquid.SetIsVisible(false)?;
+    /// Paint the glass with Mac glass (`brush` makes one that shows the
+    /// window's glass) or Windows' blur (`None`).
+    pub fn set_glass(&mut self, brush: Option<&dyn Fn() -> Result<CompositionBrush>>) -> Result<()> {
+        let fallback = self.fallback.clone();
+        let mut slabs: Vec<&mut Slab> = vec![&mut self.field, &mut self.panel, &mut self.card];
+        slabs.extend(self.buds.iter_mut());
+        for slab in slabs {
+            match brush {
+                Some(make) => slab.set_glass(&make()?, true)?,
+                None => slab.set_glass(&fallback, false)?,
             }
         }
-        self.using_lens = lens.is_some();
+        // The liquid between the pieces.
+        if let Some(make) = brush {
+            self.liquid.SetBrush(&make()?)?;
+        }
+        self.liquid.SetIsVisible(brush.is_some())?;
+        self.using_lens = brush.is_some();
         Ok(())
     }
 
@@ -789,7 +1084,7 @@ impl Bar {
 
     /// Whether (x, y) window px is on the bar or its results.
     pub fn on_glass(&self, x: f32, y: f32) -> bool {
-        self.field.contains(x, y) || self.panel.contains(x, y) || self.card.contains(x, y)
+        self.bud_at(x, y).is_some() || self.field.contains(x, y) || self.panel.contains(x, y) || self.card.contains(x, y)
     }
 
     /// Whether (x, y) bar px is over the text (the I-beam cursor shows there).
@@ -803,8 +1098,9 @@ impl Bar {
         if !self.panel.contains(x, y) || x < px || x > px + pw {
             return None;
         }
-        let y = y - py;
-        self.rows.iter().position(|r| y >= r.top && y < r.bottom)
+        let s = self.scale;
+        let (x, y) = ((x - px) / s, (y - py + self.m.scroll.value) / s);
+        self.laid.spots.iter().position(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
     }
 
     /// Draw the magnifier, the text and the selection, and place the caret.
@@ -838,21 +1134,36 @@ impl Bar {
         let p = self.palette;
         let scroll = self.scroll;
         let round = self.round.clone();
-        let placeholder = if field.is_empty() { Some(self.layout_for(&PLACEHOLDER.encode_utf16().collect::<Vec<_>>())?) } else { None };
+        let prompt = self.prompt.clone();
+        let placeholder = if field.is_empty() { Some(self.layout_for(&prompt.text.encode_utf16().collect::<Vec<_>>())?) } else { None };
+        // The keys that lead to a view, at the bar's own end.
+        let keys = match self.fonts.as_ref() {
+            Some(f) if field.is_empty() && !prompt.keys.is_empty() => Some((prompt.keys.encode_utf16().collect::<Vec<u16>>(), f.detail.clone())),
+            _ => None,
+        };
+        let end = if self.buds_out() { BAR_W - BUDS_W } else { BAR_W } - TEXT_RIGHT;
         paint(&self.field.surface, |dc| unsafe {
-            // The magnifier: a ring and a handle, SF Symbols' proportions.
             let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
-            let r = 7.2 * s;
-            let (mx, my) = (ICON_X * s - 1.6 * s, h / 2.0 - 1.6 * s);
-            dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: my }, radiusX: r, radiusY: r }, &secondary, 2.1 * s, &round);
-            let d = std::f32::consts::FRAC_1_SQRT_2;
-            dc.DrawLine(
-                D2D_POINT_2F { x: mx + r * d + 0.8 * s, y: my + r * d + 0.8 * s },
-                D2D_POINT_2F { x: mx + (r + 5.6 * s) * d + 0.8 * s, y: my + (r + 5.6 * s) * d + 0.8 * s },
-                &secondary,
-                2.4 * s,
-                &round,
-            );
+            if prompt.sign != Sign::Search {
+                signs::glyph(dc, prompt.sign, &secondary, ICON_X * s, h / 2.0, 0.92 * s)?;
+            } else {
+                // The magnifier: a ring and a handle, SF Symbols' proportions.
+                let r = 7.2 * s;
+                let (mx, my) = (ICON_X * s - 1.6 * s, h / 2.0 - 1.6 * s);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: mx, y: my }, radiusX: r, radiusY: r }, &secondary, 2.1 * s, &round);
+                let d = std::f32::consts::FRAC_1_SQRT_2;
+                dc.DrawLine(
+                    D2D_POINT_2F { x: mx + r * d + 0.8 * s, y: my + r * d + 0.8 * s },
+                    D2D_POINT_2F { x: mx + (r + 5.6 * s) * d + 0.8 * s, y: my + (r + 5.6 * s) * d + 0.8 * s },
+                    &secondary,
+                    2.4 * s,
+                    &round,
+                );
+            }
+            if let Some((t, f)) = &keys {
+                let soft = dc.CreateSolidColorBrush(&p.placeholder, None)?;
+                dc.DrawText(t, f, &D2D_RECT_F { left: (end - 120.0) * s, top: 0.0, right: end * s, bottom: h }, &soft, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
 
             dc.PushAxisAlignedClip(&D2D_RECT_F { left, top: 0.0, right: left + width, bottom: h }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let origin = D2D_POINT_2F { x: left - scroll, y: 0.0 };
@@ -888,15 +1199,6 @@ impl Bar {
         Ok(())
     }
 
-    /// The panel's height for `results`, logical px (0: no panel).
-    pub fn panel_height(results: &Results) -> f32 {
-        if results.is_empty() {
-            return 0.0;
-        }
-        let sections = results.sections.iter().filter(|s| !s.hits.is_empty()).count() as f32;
-        2.0 * PANEL_PAD + sections * HEADER_H + results.len() as f32 * ROW_H
-    }
-
     /// Show the panel `h` logical px tall (0 hides it). True if its size changed.
     fn place_panel(&mut self, h: f32) -> Result<bool> {
         if (h - self.panel_h).abs() < 0.01 {
@@ -924,7 +1226,6 @@ impl Bar {
             m.panel_grow.target = h;
             m.panel_drop.target = 0.0;
         } else if m.panel_on && was > 0.0 {
-            // Back into the bar it came from.
             // Back into the bar it came from, all the way under it.
             m.panel_leaving = true;
             m.highlight_on = false;
@@ -1020,8 +1321,19 @@ impl Bar {
         self.card_h = 0.0;
         self.shown_card = None;
         self.m = Motion::new();
+        self.laid = Laid::default();
         self.panel.show(false)?;
         self.card.show(false)?;
+        for b in &self.buds {
+            b.show(false)?;
+        }
+        self.hot = None;
+        // A view's long picture isn't needed again until it is.
+        let usual = usual_h() * self.scale;
+        if self.panel.surface.Size().map(|s| s.Height > usual + 2.0).unwrap_or(false) {
+            self.panel.shown = None;
+            self.panel.hold(&self.compositor, &self.graphics, (BAR_W * self.scale, usual))?;
+        }
         self.highlight.SetIsVisible(false)
     }
 
@@ -1031,23 +1343,39 @@ impl Bar {
         if s <= 0.0 {
             return Ok(());
         }
-        let tallest = (2.0 * PANEL_PAD + 6.0 * HEADER_H + 10.0 * ROW_H).max(CARD_MIN_H) * s;
+        let (x, y, w, h) = self.rect();
+        self.field.set_rect(&self.compositor, &self.graphics, x, y, w, h, h / 2.0, s, (BAR_W * s, h))?;
+        let out = self.bud_rects();
+        for (i, b) in self.buds.iter_mut().enumerate() {
+            match out.iter().find(|o| o.0 == i) {
+                Some(&(_, x, y, size)) => {
+                    b.set_rect(&self.compositor, &self.graphics, x, y, size, size, size / 2.0, s, (BUD * s, BUD * s))?;
+                    // Its picture comes as it leaves the bar.
+                    b.content.SetOpacity(((bud_free(i, self.m.buds.value) - 0.45) / 0.4).clamp(0.0, 1.0))?;
+                    b.show(true)?;
+                }
+                None => b.show(false)?,
+            }
+        }
+        let usual = usual_h() * s;
         if let Some((x, y, w, h)) = self.panel_rect() {
-            self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, tallest)?;
+            let need = (self.laid.height * s).clamp(usual, TALLEST).max(h);
+            self.panel.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, (w, need))?;
+            self.panel.scroll_to(self.m.scroll.value)?;
         }
         if let Some((x, y, w, h)) = self.card_rect() {
-            self.card.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, tallest)?;
+            self.card.set_rect(&self.compositor, &self.graphics, x, y, w, h, PANEL_RADIUS * s, s, (w, usual.max(h)))?;
         }
         // The highlight stretches a little as it moves, like a drop.
         let m = &self.m;
         if m.highlight_on && m.panel_on {
-            let stretch = (m.highlight_y.velocity.abs() * 0.012).min(8.0 * s);
-            let h = ROW_H * s + stretch;
-            let w = (BAR_W - 2.0 * ROW_INSET) * s;
-            self.highlight.SetOffset(Vector3 { X: ROW_INSET * s, Y: m.highlight_y.value - stretch / 2.0, Z: 0.0 })?;
+            let (tall, wide) = ((m.highlight_y.velocity.abs() * 0.012).min(8.0 * s), (m.highlight_x.velocity.abs() * 0.012).min(8.0 * s));
+            let (sw, sh, r) = self.highlight_size;
+            let (w, h) = (sw * s + wide, sh * s + tall);
+            self.highlight.SetOffset(Vector3 { X: m.highlight_x.value - wide / 2.0, Y: m.highlight_y.value - tall / 2.0 - m.scroll.value.round(), Z: 0.0 })?;
             self.highlight.SetSize(Vector2 { X: w, Y: h })?;
             self.highlight_clip.SetSize(Vector2 { X: w, Y: h })?;
-            self.highlight_clip.SetCornerRadius(Vector2 { X: ROW_RADIUS * s, Y: ROW_RADIUS * s })?;
+            self.highlight_clip.SetCornerRadius(Vector2 { X: r * s, Y: r * s })?;
             self.highlight.SetIsVisible(true)?;
         } else {
             self.highlight.SetIsVisible(false)?;
@@ -1057,6 +1385,7 @@ impl Bar {
 
     /// An icon or picture arrived from the worker.
     pub fn add_icon(&mut self, pixels: Pixels) {
+        self.fresh.insert(pixels.icon.clone());
         self.icon_pixels.insert((pixels.icon.clone(), pixels.size), pixels);
     }
 
@@ -1064,6 +1393,10 @@ impl Bar {
         let key = (icon.clone(), size);
         if let Some(b) = self.bitmaps.get(&key) {
             return b.clone();
+        }
+        // What was copied can go, and another take its number.
+        if !matches!(icon, Icon::Clip(_)) && self.bitmaps.len() > 600 {
+            self.bitmaps.clear();
         }
         let Some(px) = self.icon_pixels.remove(&key) else {
             missing.push(key);
@@ -1090,104 +1423,166 @@ impl Bar {
     }
 
     /// Draw `results` in the panel with `selected` highlighted, showing or
-    /// hiding the panel as needed. Returns whether the panel changed size
-    /// (the window must follow) and the icons still to load.
-    pub fn draw_results(&mut self, results: &Results, selected: usize) -> Result<(bool, Vec<(Icon, u32)>)> {
-        let resized = self.place_panel(Self::panel_height(results))?;
-        self.rows.clear();
+    /// hiding the panel as needed; `follow`: scroll to the chosen one.
+    /// Returns whether the panel changed size (the window must follow) and
+    /// the icons still to load.
+    pub fn draw_results(&mut self, results: &Results, selected: usize, follow: bool) -> Result<(bool, Vec<(Icon, u32)>)> {
+        let laid = lay_out(results);
+        let height = if results.len() > 0 && laid.height > usual_h() { VIEW_H } else { laid.height };
+        let s = self.scale;
+        // The highlight glides to the chosen one; with new results it's
+        // simply there, and the list back at its top.
+        let signature = results_signature(results);
+        let new = self.m.signature != signature;
+        self.m.signature = signature;
+        self.laid = laid;
+        let resized = self.place_panel(height)?;
         let mut missing = Vec::new();
         if self.panel_h <= 0.0 {
             return Ok((resized, missing));
         }
-        let s = self.scale;
-        let p = self.palette;
-        let w = BAR_W * s;
-        let Some(fonts) = self.fonts.as_ref() else { return Ok((resized, missing)) };
-        let (title_f, detail_f, header_f) = (fonts.title.clone(), fonts.detail.clone(), fonts.header.clone());
-        let surface = self.panel.surface.clone();
-        let white = rgba(1.0, 1.0, 1.0, 1.0);
-        let white_soft = rgba(1.0, 1.0, 1.0, 0.78);
-
-        // Lay the rows out first.
-        let mut y = PANEL_PAD * s;
-        let mut headers = Vec::new();
-        for section in results.sections.iter().filter(|s| !s.hits.is_empty()) {
-            headers.push((section.title.clone(), y));
-            y += HEADER_H * s;
-            for _ in &section.hits {
-                self.rows.push(RowSpot { top: y, bottom: y + ROW_H * s });
-                y += ROW_H * s;
-            }
+        let most = self.most_scroll();
+        if new {
+            self.m.scroll.snap(0.0);
         }
-        let rows = self.rows.clone();
-        // The highlight glides to the chosen row; with new results it's
-        // simply there.
-        let signature = results_signature(results);
-        if let Some(row) = rows.get(selected) {
-            let m = &mut self.m;
-            if !m.highlight_on || m.signature != signature || !self.motion {
-                m.highlight_y.snap(row.top);
-            } else {
-                m.highlight_y.target = row.top;
+        if let Some(spot) = self.laid.spots.get(selected).copied() {
+            if follow {
+                // A little beyond it, and its heading if it's first.
+                let first = self.laid.headings.iter().any(|h| (h.1 + HEADER_H - spot.y).abs() < 1.0);
+                let top = (spot.y - PANEL_PAD - if first { HEADER_H } else { 0.0 }) * s;
+                let bottom = (spot.y + spot.h + PANEL_PAD - self.panel_h) * s;
+                let at = self.m.scroll.target;
+                self.m.scroll.target = if at > top { top } else { at.max(bottom) };
             }
+            let m = &mut self.m;
+            let size = (spot.w, spot.h, if spot.h == CELL_H { CELL_RADIUS } else { ROW_RADIUS });
+            if !m.highlight_on || new || !self.motion || size != self.highlight_size {
+                m.highlight_x.snap(spot.x * s);
+                m.highlight_y.snap(spot.y * s);
+            } else {
+                m.highlight_x.target = spot.x * s;
+                m.highlight_y.target = spot.y * s;
+            }
+            self.highlight_size = size;
             m.highlight_on = true;
         } else {
             self.m.highlight_on = false;
         }
-        self.m.signature = signature;
+        self.m.scroll.target = self.m.scroll.target.clamp(0.0, most);
+        if !self.motion {
+            self.m.settle();
+        }
         self.apply()?;
-        let icon_px = (ICON * s).round();
-        let icon_size = icon_px as u32;
 
-        // Icons, made into bitmaps before painting (bitmaps belong to the
-        // device, so any drawing context can make them).
-        let mut icons: Vec<Option<ID2D1Bitmap1>> = Vec::new();
-        paint(&surface, |dc| {
-            for i in 0..results.len() {
-                let icon = results.hit(i).and_then(|h| h.icon.clone());
-                icons.push(icon.and_then(|ic| self.bitmap(dc, &ic, icon_size, &mut missing)));
+        // Of the same list, only the results that changed are drawn again:
+        // there can be hundreds.
+        let whole = whole_signature(results);
+        let part: Option<Vec<usize>> = match self.drawn {
+            Some((w, was)) if w == whole && !self.panel.blank => {
+                let icon_came = |i: usize| results.hit(i).and_then(|h| h.icon.as_ref()).is_some_and(|ic| self.fresh.contains(ic));
+                let changed = |i: usize| (was != selected && (i == was || i == selected)) || (!self.fresh.is_empty() && icon_came(i));
+                Some((0..self.laid.spots.len()).filter(|&i| changed(i)).collect())
+            }
+            _ => None,
+        };
+        self.drawn = Some((whole, selected));
+        self.panel.blank = false;
+        self.fresh.clear();
+        let parts: Vec<Option<usize>> = match part {
+            Some(list) if list.len() <= 24 => list.into_iter().map(Some).collect(),
+            _ => vec![None],
+        };
+        for only in parts {
+            self.draw_list(results, selected, only, &mut missing)?;
+        }
+        Ok((resized, missing))
+    }
+
+    /// The panel's picture, or just one result of it.
+    fn draw_list(&mut self, results: &Results, selected: usize, only: Option<usize>, missing: &mut Vec<(Icon, u32)>) -> Result<()> {
+        let p = self.palette;
+        let s = self.scale;
+        let w = BAR_W * s;
+        let Some(fonts) = self.fonts.as_ref() else { return Ok(()) };
+        let (title_f, detail_f, header_f, cell_f, key_f, note_f) = (fonts.title.clone(), fonts.detail.clone(), fonts.header.clone(), fonts.cell.clone(), fonts.key.clone(), fonts.note.clone());
+        let surface = self.panel.surface.clone();
+        let laid = self.laid.clone();
+        let row_px = (ICON * s).round();
+        let cell_px = (CELL_ICON * s).round();
+        let spot = only.and_then(|i| laid.spots.get(i).copied());
+        let draw = |dc: &ID2D1DeviceContext| {
+            let which: Vec<(usize, Spot)> = laid.spots.iter().copied().enumerate().filter(|(i, _)| only.map_or(true, |o| o == *i)).collect();
+            // Icons first, made into bitmaps (they belong to the device, so
+            // any drawing context can make them).
+            let mut icons: Vec<Option<ID2D1Bitmap1>> = Vec::new();
+            for (i, spot) in &which {
+                let icon = results.hit(*i).and_then(|h| h.icon.clone()).filter(|ic| !matches!(ic, Icon::Sign(_) | Icon::Own));
+                let size = if spot.h == CELL_H { cell_px } else { row_px } as u32;
+                icons.push(icon.and_then(|ic| self.bitmap(dc, &ic, size, missing)));
             }
             unsafe {
                 let label = dc.CreateSolidColorBrush(&p.label, None)?;
                 let secondary = dc.CreateSolidColorBrush(&p.secondary, None)?;
-                let white_b = dc.CreateSolidColorBrush(&white, None)?;
-                let white_soft_b = dc.CreateSolidColorBrush(&white_soft, None)?;
+                let white = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+                let white_soft = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.78), None)?;
                 let placeholder = dc.CreateSolidColorBrush(&p.placeholder, None)?;
-                for (title, top) in &headers {
-                    let title: &str = title;
-                    let t: Vec<u16> = title.encode_utf16().collect();
-                    let rect = D2D_RECT_F { left: ROW_ICON_X * s, top: *top + 4.0 * s, right: w - ROW_RIGHT * s, bottom: *top + HEADER_H * s };
-                    dc.DrawText(&t, &header_f, &rect, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                let text = |t: &str, f: &IDWriteTextFormat, l: f32, t0: f32, r: f32, b: f32, ink: &ID2D1SolidColorBrush| {
+                    let t: Vec<u16> = t.encode_utf16().collect();
+                    dc.DrawText(&t, f, &D2D_RECT_F { left: l * s, top: t0 * s, right: r * s, bottom: b * s }, ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                };
+                if laid.spots.is_empty() {
+                    text(&results.note, &note_f, ROW_ICON_X, 0.0, BAR_W - ROW_ICON_X, NOTE_H, &secondary);
+                    return Ok(());
                 }
-                for (i, row) in rows.iter().enumerate() {
+                for (title, top) in laid.headings.iter().filter(|_| only.is_none()) {
+                    text(title, &header_f, ROW_ICON_X, top + 4.0, BAR_W - ROW_RIGHT, top + HEADER_H, &secondary);
+                }
+                for ((i, spot), icon) in which.into_iter().zip(&icons) {
                     let Some(hit) = results.hit(i) else { continue };
                     let chosen = i == selected;
-                    let iy = (row.top + (ROW_H * s - icon_px) / 2.0).round();
-                    let ix = (ROW_ICON_X * s).round();
-                    let dest = D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px };
-                    // Rows without a picture (actions) start their text at the edge.
-                    let has_icon = hit.icon.is_some();
-                    match &icons[i] {
-                        Some(bmp) => dc.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
-                        None if has_icon => dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: 7.0 * s, radiusY: 7.0 * s }, &placeholder),
-                        None => {}
+                    let cell = spot.h == CELL_H;
+                    let px = if cell { cell_px } else { row_px };
+                    let (ix, iy) = if cell { (((spot.x + spot.w / 2.0) * s - px / 2.0).round(), ((spot.y + 9.0) * s).round()) } else { ((ROW_ICON_X * s).round(), ((spot.y + ROW_H / 2.0) * s - px / 2.0).round()) };
+                    let dest = D2D_RECT_F { left: ix, top: iy, right: ix + px, bottom: iy + px };
+                    // Rows without a picture (menus) start their text at the edge.
+                    match (icon, &hit.icon) {
+                        (_, Some(Icon::Sign(sign))) => signs::icon(dc, *sign, ix, iy, px)?,
+                        (Some(bmp), _) => dc.DrawBitmap(bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                        (None, Some(_)) => dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: px * 0.225, radiusY: px * 0.225 }, &placeholder),
+                        (None, None) => {}
                     }
-                    let text_x = if has_icon { ROW_TEXT_X } else { ROW_ICON_X };
-                    let title: Vec<u16> = hit.title.encode_utf16().collect();
-                    let detail: Vec<u16> = hit.detail.encode_utf16().collect();
-                    let right = w - ROW_RIGHT * s;
-                    let detail_w = if detail.is_empty() { 0.0 } else { 130.0 * s };
-                    let title_rect = D2D_RECT_F { left: text_x * s, top: row.top, right: right - detail_w - 8.0 * s, bottom: row.bottom };
-                    dc.DrawText(&title, &title_f, &title_rect, if chosen { &white_b } else { &label }, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
-                    if !detail.is_empty() {
-                        let rect = D2D_RECT_F { left: right - detail_w, top: row.top, right, bottom: row.bottom };
-                        dc.DrawText(&detail, &detail_f, &rect, if chosen { &white_soft_b } else { &secondary }, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    let (ink, soft) = if chosen { (&white, &white_soft) } else { (&label, &secondary) };
+                    if cell {
+                        text(&hit.title, &cell_f, spot.x + 5.0, spot.y + 9.0 + CELL_ICON + 4.0, spot.x + spot.w - 5.0, spot.y + 9.0 + CELL_ICON + 24.0, ink);
+                        continue;
+                    }
+                    let mut right = w / s - ROW_RIGHT;
+                    if !hit.keys.is_empty() {
+                        // A key cap: its letters in a faint box.
+                        let kw = 15.0 + 7.6 * hit.keys.chars().count() as f32;
+                        let (t, b) = (spot.y + ROW_H / 2.0 - 10.5, spot.y + ROW_H / 2.0 + 10.5);
+                        let cap = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: (right - kw) * s, top: t * s, right: right * s, bottom: b * s }, radiusX: 6.0 * s, radiusY: 6.0 * s };
+                        dc.DrawRoundedRectangle(&cap, if chosen { &white_soft } else { &placeholder }, 1.0 * s, None);
+                        text(&hit.keys, &key_f, right - kw, t, right, b, soft);
+                        right -= kw + 8.0;
+                    }
+                    let detail_w = if hit.detail.is_empty() { 0.0 } else { 130.0 };
+                    let from = if hit.icon.is_some() { ROW_TEXT_X } else { ROW_ICON_X };
+                    text(&hit.title, &title_f, from, spot.y, right - detail_w - 8.0, spot.y + ROW_H, ink);
+                    if detail_w > 0.0 {
+                        text(&hit.detail, &detail_f, right - detail_w, spot.y, right, spot.y + ROW_H, soft);
                     }
                 }
             }
             Ok(())
-        })?;
-        Ok((resized, missing))
+        };
+        match spot {
+            Some(r) => {
+                let part = RECT { left: (r.x * s).floor() as i32, top: (r.y * s).floor() as i32, right: ((r.x + r.w) * s).ceil() as i32, bottom: ((r.y + r.h) * s).ceil() as i32 };
+                paint_part(&surface, part, draw)
+            }
+            None => paint(&surface, draw),
+        }
     }
 
     /// Show `card` beside the results (None hides it), at least as tall as
@@ -1204,7 +1599,7 @@ impl Bar {
         let s = self.scale;
         let p = self.palette;
         let Some(fonts) = self.fonts.as_ref() else { return Ok((resized, missing)) };
-        let f = (fonts.card_title.clone(), fonts.card_kind.clone(), fonts.fact_label.clone(), fonts.fact_value.clone(), fonts.mono.clone(), fonts.big.clone());
+        let f = (fonts.card_title.clone(), fonts.card_kind.clone(), fonts.fact_label.clone(), fonts.fact_value.clone(), if card.prose { fonts.prose.clone() } else { fonts.mono.clone() }, fonts.big.clone());
         let surface = self.card.surface.clone();
         let (w, h) = (PREVIEW_W * s, self.card_h * s);
         let pad = CARD_PAD * s;
@@ -1234,21 +1629,25 @@ impl Bar {
                 let px = (size * s).round();
                 let x = ((w - px) / 2.0).round();
                 let dest = D2D_RECT_F { left: x, top: y.round(), right: x + px, bottom: y.round() + px };
-                if let Some(bmp) = self.bitmap(dc, icon, px as u32, &mut missing) {
+                if let Icon::Sign(sign) = icon {
+                    signs::icon(dc, *sign, dest.left, dest.top, px)?;
+                } else if let Some(bmp) = self.bitmap(dc, icon, px as u32, &mut missing) {
                     dc.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
                 y = dest.bottom + 16.0 * s;
             }
             // The name, up to two lines, and its kind.
-            let t: Vec<u16> = card.title.encode_utf16().collect();
-            let layout = dwrite.CreateTextLayout(&t, &f.0, w - 2.0 * pad, 46.0 * s)?;
-            layout.SetMaxHeight(46.0 * s)?;
-            let mut m = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut m)?;
-            dc.PushAxisAlignedClip(&D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 46.0 * s }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            dc.DrawTextLayout(D2D_POINT_2F { x: pad, y }, &layout, &label, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            dc.PopAxisAlignedClip();
-            y += m.height.min(46.0 * s) + 2.0 * s;
+            if !card.title.is_empty() {
+                let t: Vec<u16> = card.title.encode_utf16().collect();
+                let layout = dwrite.CreateTextLayout(&t, &f.0, w - 2.0 * pad, 46.0 * s)?;
+                layout.SetMaxHeight(46.0 * s)?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut m)?;
+                dc.PushAxisAlignedClip(&D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 46.0 * s }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.DrawTextLayout(D2D_POINT_2F { x: pad, y }, &layout, &label, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                dc.PopAxisAlignedClip();
+                y += m.height.min(46.0 * s) + 2.0 * s;
+            }
             if !card.kind.is_empty() {
                 let t: Vec<u16> = card.kind.encode_utf16().collect();
                 dc.DrawText(&t, &f.1, &D2D_RECT_F { left: pad, top: y, right: w - pad, bottom: y + 20.0 * s }, &secondary, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -1351,5 +1750,52 @@ impl Bar {
         }))?;
         self.batch = Some(batch);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{Action, Hit, Section};
+
+    fn hits(n: usize) -> Vec<Hit> {
+        (0..n).map(|i| Hit { title: format!("{i}"), detail: String::new(), icon: None, action: Action::Menu(i), keys: String::new() }).collect()
+    }
+
+    fn results(parts: &[(usize, bool)]) -> Results {
+        Results { sections: parts.iter().map(|p| Section { title: "x".into(), hits: hits(p.0), grid: p.1 }).collect(), note: String::new() }
+    }
+
+    #[test]
+    fn rows_stay_as_tall_as_they_were() {
+        let l = lay_out(&results(&[(1, false), (3, false)]));
+        assert_eq!(l.height, 2.0 * PANEL_PAD + 2.0 * HEADER_H + 4.0 * ROW_H);
+        assert_eq!(l.spots.len(), 4);
+        assert_eq!(l.spots[1].y, PANEL_PAD + 2.0 * HEADER_H + ROW_H);
+        assert!(l.height <= usual_h());
+        assert_eq!(lay_out(&Results::default()).height, 0.0);
+        assert_eq!(lay_out(&Results { note: "No Results".into(), ..Default::default() }).height, NOTE_H);
+    }
+
+    #[test]
+    fn icons_stand_side_by_side() {
+        let l = lay_out(&results(&[(3, true), (ACROSS + 2, true)]));
+        assert_eq!(l.spots.len(), ACROSS + 5);
+        assert!((l.spots[ACROSS - 1 + 3].x + l.spots[0].w - (BAR_W - ROW_INSET)).abs() < 0.01, "a full row fills the panel");
+        // Down from the third of three to the third of the next group, then
+        // to the last of a short row, and up again.
+        assert_eq!(next_line(&l.spots, 2, true), 3 + 2);
+        assert_eq!(next_line(&l.spots, 3 + 5, true), 3 + ACROSS + 1);
+        assert_eq!(next_line(&l.spots, 3 + ACROSS, false), 3);
+        assert_eq!(next_line(&l.spots, 3 + ACROSS, true), 3 + ACROSS, "nothing below");
+        assert_eq!(next_line(&l.spots, 0, false), 0);
+    }
+
+    #[test]
+    fn buttons_come_off_one_after_another() {
+        assert!((0..BUDS).all(|i| bud_free(i, 0.0) == 0.0));
+        assert!((0..BUDS).all(|i| bud_free(i, 1.0) == 1.0));
+        let half: Vec<f32> = (0..BUDS).map(|i| bud_free(i, 0.5)).collect();
+        assert_eq!((half[0], half[3]), (0.0, 1.0), "the last one first");
     }
 }

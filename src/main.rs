@@ -36,13 +36,17 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod banner;
 mod bar;
 mod calc;
+mod clips;
+mod commands;
 mod control;
 mod dock;
 mod dockwin;
 mod drag;
 mod files;
+mod float;
 mod glass;
 mod index;
 mod kit;
@@ -59,6 +63,7 @@ mod rank;
 mod screen;
 mod search;
 mod settings;
+mod signs;
 mod snap;
 mod spring;
 mod stage;
@@ -66,6 +71,7 @@ mod system;
 mod taskbar;
 mod tasks;
 mod text;
+mod timer;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -74,9 +80,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
@@ -108,8 +112,15 @@ const WM_FRAME: u32 = WM_APP + 13;
 const WM_OVERVIEW: u32 = WM_APP + 14;
 /// The front window takes a place (`snap::SPOTS`).
 const WM_SNAP: u32 = WM_APP + 15;
-/// Clipboard formats for copying a file itself.
-const CF_HDROP: u32 = 15;
+/// Do what was chosen (`App::after`) and stay open.
+const WM_AFTER: u32 = WM_APP + 16;
+/// Something was copied.
+const WM_CLIPS: u32 = WM_APP + 17;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The PC's own values are looked at again after this long.
+const VALUES_AFTER_S: u64 = 20;
+/// The chosen thing's picture in the Clipboard view's card, logical px.
+const CARD_CLIP: f32 = 268.0;
 /// The preview card's picture, logical px.
 const CARD_IMAGE: f32 = 128.0;
 const CARD_ICON: f32 = 96.0;
@@ -130,8 +141,6 @@ const APPEAR_TIMER: usize = 4;
 const KEEP_WARM_MS: u32 = 60 * 1000;
 /// The longest a cold open waits for its first Mac glass frame.
 const APPEAR_WAIT_MS: u32 = 80;
-/// Clipboard text format (CF_UNICODETEXT).
-const CF_TEXT_UTF16: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
@@ -150,6 +159,12 @@ struct Opening {
 struct Bench {
     left: u32,
     openings: Vec<Opening>,
+}
+
+/// What to do once the bar is away and the app before has the keyboard.
+enum After {
+    Do(commands::Do),
+    Paste,
 }
 
 struct App {
@@ -185,14 +200,25 @@ struct App {
     file_search: files::FileSearch,
     /// Files from the index, and the search they were found for.
     files: Vec<files::FileHit>,
-    files_for: String,
-    /// What the results are for.
-    searched: Option<String>,
+    files_for: Option<String>,
+    /// What's looked through, and what the results are for.
+    view: search::View,
+    searched: Option<(search::View, String)>,
+    after: Option<After>,
+    /// Choosing a quick key: for what (its key and name), and what was
+    /// typed before.
+    naming: Option<(String, String, text::Field)>,
+    /// The view button pointed at.
+    hot: Option<usize>,
+    /// When the PC's own values were last asked for.
+    valued: Option<Instant>,
     selected: usize,
     /// Icons asked for and not yet back.
     asked: std::collections::HashSet<(index::Icon, u32)>,
-    /// Quick Look: the preview card beside the results (Ctrl+Y).
+    /// Quick Look: the preview card beside the results (Ctrl+Y), and
+    /// beside what was copied.
     quick_look: bool,
+    clip_look: bool,
     preview: preview::Loader,
     /// The chosen file's facts, once read.
     facts: Option<preview::Preview>,
@@ -297,6 +323,7 @@ fn palette(stage_light: Option<bool>) -> bar::Palette {
 fn repaint() {
     let light = with_app(|app| app.stage.as_ref().map(|s| s.light)).flatten();
     let now = palette(light);
+    banner::set_palette(now);
     with_app(|app| {
         let _ = app.bar.set_palette(now);
         if app.state == State::Shown {
@@ -321,6 +348,7 @@ fn choose_glass() {
     menu::set_liquid(on);
     menubar::set_liquid(on);
     control::set_liquid(on);
+    banner::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
 
@@ -337,7 +365,7 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
         with_app(|app| {
             app.searched = None;
             app.files.clear();
-            app.files_for.clear();
+            app.files_for = None;
         });
     }
     if was.shortcut != p.shortcut {
@@ -353,6 +381,26 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
     if was.corner != p.corner {
         overview::set_corner(p.corner);
     }
+    if was.clips != p.clips {
+        clips::set_on(p.clips != 0);
+    }
+}
+
+static ON_STAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test on the stand-in desktop: nothing real may be read or changed.
+pub fn on_stage() -> bool {
+    ON_STAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The PC's own values changed or came in: the actions' names follow.
+fn system_news() {
+    with_app(|app| {
+        let about = |r: &search::Results| r.sections.iter().flat_map(|s| &s.hits).any(|h| matches!(h.action, search::Action::Do(_)));
+        if app.state == State::Shown && app.naming.is_none() && (app.view == search::View::Actions || about(&app.results)) {
+            app.look_again();
+        }
+    });
 }
 
 /// The shortcut that opens Search now: its place in `prefs::SHORTCUT`, or
@@ -500,6 +548,10 @@ impl App {
 
     fn lens_shapes(&self) -> Vec<lens::LensShape> {
         let (x, y, w, h) = self.bar.rect();
+        let drop = |(_, x, y, size): (usize, f32, f32, f32)| {
+            let r = size / 2.0;
+            lens::LensShape { cx: x + r, cy: y + r, half_width: r, half_height: r, top_radius: r, bottom_radius: r, power: 2.0 }
+        };
         let mut shapes = vec![lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: h / 2.0, bottom_radius: h / 2.0, power: 2.0 }];
         if let Some((x, y, w, h)) = self.bar.panel_rect() {
             let r = 26.0 * self.scale;
@@ -509,10 +561,15 @@ impl App {
             let r = 26.0 * self.scale;
             shapes.push(lens::LensShape { cx: x + w / 2.0, cy: y + h / 2.0, half_width: w / 2.0, half_height: h / 2.0, top_radius: r, bottom_radius: r, power: 2.0 });
         }
+        shapes.extend(self.bar.bud_rects().into_iter().map(drop));
         shapes
     }
 
     fn redraw(&mut self) {
+        if self.state == State::Shown {
+            self.update_buds();
+        }
+        self.bar.set_prompt(self.prompt());
         if let Err(e) = self.bar.draw(&self.field) {
             elog!("draw failed: {}", e.message());
         }
@@ -520,66 +577,162 @@ impl App {
         self.refresh_results();
     }
 
+    /// The view buttons are out while there's nothing else to show.
+    fn update_buds(&mut self) {
+        let out = self.view == search::View::All && self.field.is_empty() && self.menu.is_none() && self.naming.is_none();
+        if !out {
+            self.hot = None;
+        }
+        let _ = self.bar.set_hot(self.hot);
+        let _ = self.bar.set_buds(out);
+        self.start_motion();
+    }
+
+    /// What the empty field says.
+    fn prompt(&self) -> bar::Prompt {
+        use search::View;
+        let plain = |sign, text: String| bar::Prompt { sign, text, keys: String::new() };
+        if let Some((_, name, _)) = &self.naming {
+            return plain(signs::Sign::Actions, format!("Quick key for {name}"));
+        }
+        match (self.view, self.hot) {
+            (View::All, Some(i)) => bar::Prompt { sign: signs::Sign::Search, text: View::BUTTONS[i].name().into(), keys: format!("Ctrl+{}", i + 1) },
+            (View::All, None) => plain(signs::Sign::Search, View::All.name().into()),
+            (v, _) => plain(v.sign(), format!("Search {}", v.name())),
+        }
+    }
+
+    /// Point at a view button, or none.
+    fn point_at(&mut self, hot: Option<usize>) {
+        let hot = hot.filter(|_| self.bar.buds_out());
+        if self.hot == hot {
+            return;
+        }
+        self.hot = hot;
+        let _ = self.bar.set_hot(hot);
+        self.bar.set_prompt(self.prompt());
+        let _ = self.bar.draw(&self.field);
+    }
+
+    /// Look through something else, with nothing typed.
+    fn set_view(&mut self, view: search::View) {
+        self.view = view;
+        self.hot = None;
+        self.menu = None;
+        self.naming = None;
+        self.field.clear();
+        self.redraw();
+    }
+
     /// Search again if the text changed, then draw the results; the window
     /// follows the panel's size.
     fn refresh_results(&mut self) {
         let query = self.field.string();
-        if self.searched.as_deref() != Some(query.as_str()) {
+        let now = (self.view, query.clone());
+        if self.naming.is_some() {
+            self.results = search::Results { note: "Type a few letters, then Enter. Typing them finds it first.".into(), ..Default::default() };
+            self.searched = None;
+        } else if self.searched.as_ref() != Some(&now) {
             let t = Instant::now();
             let typed = query.trim();
-            if typed.chars().count() >= 2 && calc::answer(typed).is_none() && self.stage_files() {
-                self.file_search.search(typed);
+            let files = match self.view {
+                search::View::All => typed.chars().count() >= 2 && calc::answer(typed).is_none() && prefs::get().files,
+                search::View::Files => true,
+                _ => false,
+            };
+            if files {
+                self.look_for_files(typed);
             }
+            self.freshen_values();
             self.results = self.find(&query);
             self.selected = 0;
             self.menu = None;
             self.mouse_at = cursor();
-            self.searched = Some(query);
+            self.searched = Some(now);
             let ms = t.elapsed().as_secs_f32() * 1000.0;
             if ms > 2.0 {
                 info!("search took {ms:.1} ms");
             }
         }
-        self.draw_results();
+        self.draw_results(true);
+    }
+
+    fn look_for_files(&mut self, typed: &str) {
+        // The stage has files of its own (its pictures get shared), unless
+        // asked with --files.
+        if self.stage.is_some() && !std::env::args().any(|a| a == "--files") {
+            if self.view == search::View::Files {
+                self.files = files::pretend(typed);
+                self.files_for = Some(typed.to_string());
+            }
+            return;
+        }
+        self.file_search.search(typed);
+    }
+
+    /// Wi-Fi, sound and the like, as they are now, before an action is
+    /// named after them.
+    fn freshen_values(&mut self) {
+        let wanted = match self.view {
+            search::View::All => !self.field.is_empty(),
+            view => view == search::View::Actions,
+        };
+        if wanted && self.stage.is_none() && self.valued.map_or(true, |t| t.elapsed().as_secs() > VALUES_AFTER_S) {
+            self.valued = Some(Instant::now());
+            system::ask(system::Ask::All);
+        }
     }
 
     fn find(&self, query: &str) -> search::Results {
-        let fresh = self.files_for == query.trim();
-        search::search(&self.items, &self.usage, query, self.browser.as_deref(), &self.files, fresh)
+        let fresh = self.files_for.as_deref() == Some(query.trim());
+        let mut state = commands::State::now();
+        if self.stage.is_some() {
+            state.dark = self.bar.palette().dark;
+        }
+        match self.view {
+            search::View::All => search::search(&self.items, &self.usage, query, self.browser.as_deref(), &self.files, fresh, &state),
+            view => {
+                let kept = if view == search::View::Clipboard { clips::list() } else { Vec::new() };
+                search::view(view, &self.items, &self.usage, query, &self.files, fresh, &state, &kept)
+            }
+        }
     }
 
-    /// Files from the index for the stage too (its screenshots show file
-    /// names), only when asked with --files.
-    fn stage_files(&self) -> bool {
-        prefs::get().files && (self.stage.is_none() || std::env::args().any(|a| a == "--files"))
-    }
-
-    /// Files arrived: show them, keeping the chosen row chosen.
-    fn files_found(&mut self, found: files::Found) {
+    /// The same search again, keeping the chosen row chosen.
+    fn look_again(&mut self) {
         let query = self.field.string();
-        if found.query != query.trim() {
+        // A row chosen by the user stays chosen; otherwise the Top Hit is.
+        let chosen = (self.selected > 0).then(|| self.results.hit(self.selected).map(|h| h.action.clone())).flatten();
+        let was = self.selected;
+        self.results = self.find(&query);
+        self.selected = match chosen {
+            Some(a) => (0..self.results.len()).find(|&i| self.results.hit(i).map(|h| h.action == a).unwrap_or(false)).unwrap_or(was.min(self.results.len().saturating_sub(1))),
+            None => 0,
+        };
+        if self.state == State::Shown {
+            self.draw_results(false);
+        }
+    }
+
+    /// Files arrived: show them.
+    fn files_found(&mut self, found: files::Found) {
+        if self.naming.is_some() || found.query != self.field.string().trim() {
             return;
         }
         info!("files: {} found ({} by contents)", found.hits.len(), found.hits.iter().filter(|h| h.by_content).count());
         self.files = found.hits;
-        self.files_for = found.query;
-        // A row chosen by the user stays chosen; otherwise the Top Hit is.
-        let chosen = (self.selected > 0).then(|| self.results.hit(self.selected).map(|h| h.action.clone())).flatten();
-        self.results = self.find(&query);
-        self.selected = chosen.and_then(|a| (0..self.results.len()).find(|&i| self.results.hit(i).map(|h| h.action == a).unwrap_or(false))).unwrap_or(0);
-        if self.state == State::Shown {
-            self.draw_results();
-        }
+        self.files_for = Some(found.query);
+        self.look_again();
     }
 
     /// Draw the results (or the actions menu) and the preview card; the
-    /// window follows their size.
-    fn draw_results(&mut self) {
+    /// window follows their size. `follow`: scroll to the chosen one.
+    fn draw_results(&mut self, follow: bool) {
         let mut resized = false;
         let mut missing = Vec::new();
         let drawn = match &self.menu {
-            Some((list, chosen)) => self.bar.draw_results(&menu_results(list), *chosen),
-            None => self.bar.draw_results(&self.results, self.selected),
+            Some((list, chosen)) => self.bar.draw_results(&menu_results(list), *chosen, true),
+            None => self.bar.draw_results(&self.results, self.selected, follow),
         };
         match drawn {
             Ok((r, m)) => {
@@ -657,13 +810,35 @@ impl App {
             search::Action::File(p) => Subject::File(p.clone(), std::path::Path::new(p).is_dir()),
             search::Action::Copy(answer) => Subject::Sum(answer.clone(), self.field.string().trim().to_string()),
             search::Action::Web(url) => Subject::Web(url.clone()),
+            search::Action::Do(_) => Subject::Command,
+            search::Action::Clip(id) => {
+                let clip = clips::get(*id)?;
+                match &clip.what {
+                    clips::What::Text { text, .. } => Subject::Clip(true, clips::link(text), None),
+                    clips::What::Files(f) => Subject::Clip(false, None, f.first().cloned()),
+                    clips::What::Picture { .. } => Subject::Clip(false, None, None),
+                }
+            }
             search::Action::Menu(_) => return None,
         })
     }
 
+    /// What a quick key can lead to: the chosen app, page or action, by its
+    /// key in what's remembered, and its name.
+    fn named(&self) -> Option<(String, String)> {
+        let hit = self.results.hit(self.selected)?;
+        let key = match &hit.action {
+            search::Action::Open(i) => self.items.get(*i)?.key(),
+            search::Action::Do(act) => commands::key(act),
+            _ => return None,
+        };
+        Some((key, hit.title.clone()))
+    }
+
     /// The preview card for the chosen result, when Quick Look is on.
     fn card(&mut self) -> Option<bar::Card> {
-        if !self.quick_look || self.results.is_empty() {
+        let on = if self.view == search::View::Clipboard { self.clip_look } else { self.quick_look };
+        if !on || self.results.is_empty() || self.naming.is_some() {
             return None;
         }
         let hit = self.results.hit(self.selected)?.clone();
@@ -723,6 +898,47 @@ impl App {
                 card.image = hit.icon.clone().map(|i| (i, CARD_ICON));
                 card.facts.push(("Enter".into(), "Opens your browser".into()));
             }
+            search::Action::Do(act) => {
+                card.kind = "Action".into();
+                card.image = hit.icon.clone().map(|i| (i, CARD_ICON));
+                let key = commands::key(act);
+                let own = commands::all(&commands::State::now()).into_iter().find(|c| commands::key(&c.act) == key).map(|c| c.quick);
+                if let Some(k) = self.usage.quick(&key).or(own) {
+                    card.facts.push(("Quick key".into(), k.to_uppercase()));
+                }
+                if let Some(k) = commands::shortcut(act) {
+                    card.facts.push(("Shortcut".into(), k));
+                }
+            }
+            search::Action::Clip(id) => {
+                let clip = clips::get(*id)?;
+                match &clip.what {
+                    clips::What::Text { text, .. } => {
+                        card.kind = if clips::link(text).is_some() { "Link".into() } else { "Text".into() };
+                        card.title = String::new();
+                        card.prose = true;
+                        card.text = Some(text.chars().take(1500).collect());
+                        card.facts.push(("Characters".into(), preview::group(text.chars().count() as u64)));
+                    }
+                    clips::What::Files(f) => {
+                        card.kind = if f.len() == 1 { "File".into() } else { format!("{} files", f.len()) };
+                        card.image = hit.icon.clone().map(|i| (i, CARD_IMAGE));
+                        if let Some((dir, _)) = f.first().and_then(|p| p.rsplit_once('\\')) {
+                            card.facts.push(("Where".into(), dir.to_string()));
+                        }
+                    }
+                    clips::What::Picture { png, .. } => {
+                        card.kind = "Picture".into();
+                        card.title = String::new();
+                        card.image = Some((index::Icon::Clip(*id), CARD_CLIP));
+                        card.facts.push(("Size".into(), preview::size_text(png.len() as u64)));
+                    }
+                }
+                if let Some((app, _)) = &clip.from {
+                    card.facts.push(("From".into(), app.clone()));
+                }
+                card.facts.push(("Copied".into(), preview::ago(clip.when)));
+            }
             search::Action::Menu(_) => return None,
         }
         Some(card)
@@ -732,24 +948,72 @@ impl App {
     fn facts_read(&mut self, facts: preview::Preview) {
         self.facts = Some(facts);
         if self.state == State::Shown && self.quick_look {
-            self.draw_results();
+            self.draw_results(false);
         }
     }
 
     /// Ctrl+Y: Quick Look on or off, remembered between openings.
     fn toggle_quick_look(&mut self) {
-        self.quick_look = !self.quick_look;
-        info!("quick look {}", if self.quick_look { "on" } else { "off" });
-        self.draw_results();
+        let on = if self.view == search::View::Clipboard { &mut self.clip_look } else { &mut self.quick_look };
+        *on = !*on;
+        info!("quick look {}", if *on { "on" } else { "off" });
+        self.draw_results(true);
     }
 
     /// Ctrl+K: the actions for the chosen result, or back to the results.
     fn toggle_menu(&mut self) {
         if self.menu.take().is_none() {
             let Some(subject) = self.subject() else { return };
-            self.menu = Some((actions::for_subject(&subject.borrow()), 0));
+            let mut list = actions::for_subject(&subject.borrow());
+            if let Some((key, _)) = self.named() {
+                list.push(actions::Action { title: "Set Quick Key\u{2026}", keys: "", act: actions::Act::QuickKey });
+                if self.usage.quick(&key).is_some() {
+                    list.push(actions::Action { title: "Remove Quick Key", keys: "", act: actions::Act::NoQuickKey });
+                }
+            }
+            self.menu = Some((list, 0));
         }
-        self.draw_results();
+        self.draw_results(true);
+    }
+
+    /// Choose what to type for the chosen result from now on.
+    fn start_naming(&mut self) {
+        let Some((key, name)) = self.named() else { return };
+        let typed = std::mem::take(&mut self.field);
+        self.menu = None;
+        self.naming = Some((key, name, typed));
+        self.redraw();
+    }
+
+    /// Back to the search; `keep`: with what was typed as the quick key.
+    fn end_naming(&mut self, keep: bool) {
+        let Some((key, _, typed)) = self.naming.take() else { return };
+        let quick = std::mem::replace(&mut self.field, typed).string();
+        if keep {
+            self.usage.set_quick(&key, &quick);
+            self.usage.save();
+            info!("quick key set");
+        }
+        self.searched = None;
+        self.redraw();
+    }
+
+    /// The chosen kept copy.
+    fn chosen_clip(&self) -> Option<u64> {
+        match self.results.hit(self.selected)?.action {
+            search::Action::Clip(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Paste a kept copy into the app before, once the bar is away.
+    fn paste(&mut self, id: u64, plain: bool) -> Option<bool> {
+        if !clips::put_back(self.hwnd, id, plain) {
+            return None;
+        }
+        info!("paste from the clipboard history");
+        self.after = Some(After::Paste);
+        Some(true)
     }
 
     /// Do an action. Returns whether the bar should close and, if so,
@@ -770,12 +1034,12 @@ impl App {
                 launch_with("rundll32.exe".to_string(), format!("shell32.dll,OpenAs_RunDLL {path}"));
             }
             Act::CopyFile(path) => {
-                set_clipboard_file(self.hwnd, &path);
+                clips::put_file(self.hwnd, &path);
                 info!("copied a file");
                 return Some(true);
             }
             Act::CopyText(text) => {
-                set_clipboard(self.hwnd, &text);
+                clips::put_text(self.hwnd, &text);
                 info!("copied text");
                 return Some(true);
             }
@@ -785,6 +1049,37 @@ impl App {
             Act::Terminal(path) => launch_with("wt.exe".to_string(), format!("-d \"{path}\"")),
             Act::Uninstall => launch("ms-settings:appsfeatures".to_string()),
             Act::Calculator => launch(format!("shell:AppsFolder\\{}", index::CALCULATOR_APP)),
+            Act::PastePlain => return self.paste(self.chosen_clip()?, true),
+            Act::CopyClip => {
+                clips::put_back(self.hwnd, self.chosen_clip()?, false);
+                return Some(true);
+            }
+            Act::RemoveClip => {
+                clips::remove(self.chosen_clip()?);
+                self.menu = None;
+                self.look_again();
+                return None;
+            }
+            Act::ClearClips => {
+                clips::clear();
+                self.menu = None;
+                self.look_again();
+                return None;
+            }
+            Act::Link(url) => launch(url),
+            Act::QuickKey => {
+                self.start_naming();
+                return None;
+            }
+            Act::NoQuickKey => {
+                let (key, _) = self.named()?;
+                self.usage.set_quick(&key, "");
+                self.usage.save();
+                self.menu = None;
+                self.searched = None;
+                self.redraw();
+                return None;
+            }
         }
         Some(false)
     }
@@ -817,17 +1112,31 @@ impl App {
         }
     }
 
-    fn select(&mut self, i: usize) {
+    /// Choose a row; `follow`: scroll to it (not under the pointer).
+    fn select(&mut self, i: usize, follow: bool) {
         if let Some((list, chosen)) = self.menu.as_mut() {
             if i != *chosen && i < list.len() {
                 *chosen = i;
-                self.draw_results();
+                self.draw_results(follow);
             }
             return;
         }
         if i != self.selected && i < self.results.len() {
             self.selected = i;
-            self.draw_results();
+            self.draw_results(follow);
+        }
+    }
+
+    /// Left or right among icons that stand side by side.
+    fn sideways(&mut self, right: bool) {
+        let to = if right { self.selected + 1 } else { self.selected.saturating_sub(1) };
+        self.select(to.min(self.results.len().saturating_sub(1)), true);
+    }
+
+    /// The wheel over the list.
+    fn wheel(&mut self, notches: f32) {
+        if self.bar.scroll_by(-notches * 110.0) {
+            self.start_motion();
         }
     }
 
@@ -835,7 +1144,7 @@ impl App {
     fn step(&mut self, down: bool, by_group: bool) {
         if let Some((list, chosen)) = &self.menu {
             let to = if down { (*chosen + 1).min(list.len().saturating_sub(1)) } else { chosen.saturating_sub(1) };
-            self.select(to);
+            self.select(to, true);
             return;
         }
         let n = self.results.len();
@@ -851,12 +1160,10 @@ impl App {
                 let here = starts.iter().copied().filter(|&s| s <= self.selected).last().unwrap_or(0);
                 if here < self.selected { here } else { starts.iter().copied().filter(|&s| s < here).last().unwrap_or(0) }
             }
-        } else if down {
-            (self.selected + 1).min(n - 1)
         } else {
-            self.selected.saturating_sub(1)
+            self.bar.line(self.selected, down)
         };
-        self.select(to);
+        self.select(to, true);
     }
 
     /// Open the chosen result. Returns whether focus should go back to
@@ -885,7 +1192,7 @@ impl App {
                 Some(false)
             }
             search::Action::Copy(text) => {
-                set_clipboard(self.hwnd, &text);
+                clips::put_text(self.hwnd, &text);
                 info!("copied a calculator answer");
                 Some(true)
             }
@@ -893,6 +1200,25 @@ impl App {
                 info!("web search");
                 launch(url);
                 Some(false)
+            }
+            search::Action::Clip(id) => self.paste(id, false),
+            // More to type.
+            search::Action::Do(commands::Do::Type(words)) => {
+                self.set_view(search::View::All);
+                self.field.insert(words);
+                self.redraw();
+                None
+            }
+            search::Action::Do(act) => {
+                self.usage.record(&commands::key(&act), &query);
+                self.usage.save();
+                let stay = act == commands::Do::KeepClips;
+                self.after = Some(After::Do(act));
+                if stay {
+                    post(self.hwnd, WM_AFTER);
+                    return None;
+                }
+                Some(true)
             }
             search::Action::Menu(_) => None,
         }
@@ -923,16 +1249,12 @@ impl App {
         }
     }
 
-    /// Mac glass for both pieces, each from its own brush.
+    /// Mac glass for every piece, each from its own brush.
     fn use_lens_brushes(&mut self) {
         let Some(lens) = self.lens.as_ref() else { return };
-        let (bx, by, _, _) = self.bar.rect();
-        let s = self.scale;
-        let (px, py) = (bar::MARGIN * s, (bar::MARGIN + bar::BAR_H + 8.0) * s);
-        let c = self.bar.compositor();
-        let cx = (bar::MARGIN + bar::BAR_W + 8.0) * s;
-        if let (Ok(a), Ok(b), Ok(d), Ok(e)) = (lens.brush_at(c, bx, by), lens.brush_at(c, px, py), lens.brush_at(c, cx, py), lens.brush_at(c, 0.0, 0.0)) {
-            let _ = self.bar.set_glass(Some([a, b, d, e]));
+        let c = self.bar.compositor().clone();
+        if let Err(e) = self.bar.set_glass(Some(&|| lens.brush_at(&c, 0.0, 0.0))) {
+            elog!("glass: {}", e.message());
         }
     }
 
@@ -961,6 +1283,7 @@ impl App {
             let _ = KillTimer(self.hwnd, APPEAR_TIMER);
         }
         let _ = self.bar.appear(self.motion);
+        self.update_buds();
     }
 
     /// Everything before the window shows. Returns where to put it.
@@ -990,7 +1313,15 @@ impl App {
             self.indexed_at = Some(Instant::now());
             self.worker.reindex();
         }
-        // Like Spotlight: the last search comes back, selected, with its results.
+        // Like Spotlight: the last search comes back, selected, with its
+        // results; a view doesn't.
+        self.naming = None;
+        self.after = None;
+        self.hot = None;
+        if self.view != search::View::All {
+            self.view = search::View::All;
+            self.field.clear();
+        }
         self.field.select_all();
         self.selected = 0;
         self.menu = None;
@@ -1039,6 +1370,7 @@ impl App {
         } else {
             self.waiting_for_glass = false;
             let _ = self.bar.appear(motion);
+            self.update_buds();
         }
         marks.mark("animate");
         info!("show: {}", marks.line());
@@ -1090,7 +1422,7 @@ impl App {
 
     fn copy(&self) {
         if self.field.has_selection() {
-            set_clipboard(self.hwnd, &self.field.selected());
+            clips::put_text(self.hwnd, &self.field.selected());
         }
     }
 
@@ -1100,6 +1432,15 @@ impl App {
         match vk {
             VK_ESCAPE if self.menu.is_some() => {
                 self.menu = None;
+            }
+            VK_ESCAPE if self.naming.is_some() => {
+                self.end_naming(false);
+                return Some(false);
+            }
+            // Out of a view, as out of a folder.
+            VK_ESCAPE | VK_BACK if f.is_empty() && self.view != search::View::All => {
+                self.set_view(search::View::All);
+                return Some(false);
             }
             VK_ESCAPE => {
                 // Esc clears the search first, then closes, as in Spotlight.
@@ -1115,6 +1456,27 @@ impl App {
                 self.step(vk == VK_DOWN, ctrl);
                 return Some(false);
             }
+            VK_LEFT | VK_RIGHT if !ctrl && !shift && self.menu.is_none() && self.bar.is_grid(self.selected) => {
+                self.sideways(vk == VK_RIGHT);
+                return Some(false);
+            }
+            // Along the view buttons, and back to the field.
+            VK_LEFT | VK_RIGHT | VK_TAB if self.bar.buds_out() => {
+                let back = vk == VK_LEFT || (vk == VK_TAB && shift);
+                let to = match (self.hot, back) {
+                    (None, false) => Some(0),
+                    (None, true) => None,
+                    (Some(i), false) => Some((i + 1).min(bar::BUDS - 1)),
+                    (Some(i), true) => i.checked_sub(1),
+                };
+                self.point_at(to);
+                return Some(false);
+            }
+            VK_TAB => return Some(false),
+            VK_DELETE if !ctrl && !shift && self.view == search::View::Clipboard && self.menu.is_none() && f.caret() == f.text().len() => {
+                self.act(actions::Act::RemoveClip);
+                return Some(false);
+            }
             VK_LEFT => f.left(ctrl, shift),
             VK_RIGHT => f.right(ctrl, shift),
             VK_HOME | VK_UP => f.home(shift),
@@ -1122,18 +1484,22 @@ impl App {
             VK_BACK => f.backspace(ctrl),
             VK_DELETE if shift && !ctrl => {
                 if let Some(s) = f.cut() {
-                    set_clipboard(self.hwnd, &s);
+                    clips::put_text(self.hwnd, &s);
                 }
             }
             VK_DELETE => f.delete(ctrl),
             VK_INSERT if ctrl => self.copy(),
             VK_INSERT if shift => {
-                if let Some(s) = get_clipboard(self.hwnd) {
+                if let Some(s) = clips::text_now(self.hwnd) {
                     self.field.paste(&s);
                 }
             }
             _ if ctrl => match vk.0 as u8 {
-                b'K' => {
+                n @ b'1'..=b'4' => {
+                    self.set_view(search::View::BUTTONS[(n - b'1') as usize]);
+                    return Some(false);
+                }
+                b'K' if self.naming.is_none() => {
                     self.toggle_menu();
                     return Some(false);
                 }
@@ -1144,11 +1510,11 @@ impl App {
                 b'A' => f.select_all(),
                 b'X' => {
                     if let Some(s) = f.cut() {
-                        set_clipboard(self.hwnd, &s);
+                        clips::put_text(self.hwnd, &s);
                     }
                 }
                 b'V' => {
-                    if let Some(s) = get_clipboard(self.hwnd) {
+                    if let Some(s) = clips::text_now(self.hwnd) {
                         self.field.paste(&s);
                     }
                 }
@@ -1218,61 +1584,14 @@ impl Marks {
     }
 }
 
-fn set_clipboard(hwnd: HWND, s: &str) {
-    let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        if !OpenClipboard(hwnd).as_bool() {
-            return;
-        }
-        EmptyClipboard();
-        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
-            let p = GlobalLock(mem) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
-                GlobalUnlock(mem);
-                let _ = SetClipboardData(CF_TEXT_UTF16, HANDLE(mem.0));
-            }
-        }
-        CloseClipboard();
-    }
-}
-
-/// Put a file itself on the clipboard, to paste in Explorer or a chat.
-fn set_clipboard_file(hwnd: HWND, path: &str) {
-    // DROPFILES (20 bytes, wide names) then the path, double-terminated.
-    let units: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
-    let mut bytes = Vec::with_capacity(20 + units.len() * 2);
-    for v in [20u32, 0, 0, 0, 1] {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    for u in &units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    unsafe {
-        if !OpenClipboard(hwnd).as_bool() {
-            return;
-        }
-        EmptyClipboard();
-        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
-            let p = GlobalLock(mem) as *mut u8;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-                GlobalUnlock(mem);
-                let _ = SetClipboardData(CF_HDROP, HANDLE(mem.0));
-            }
-        }
-        CloseClipboard();
-    }
-}
-
 /// The actions menu as rows: no icons, each with its shortcut.
 fn menu_results(list: &[actions::Action]) -> search::Results {
     let hits = list
         .iter()
         .enumerate()
-        .map(|(i, a)| search::Hit { title: a.title.to_string(), detail: a.keys.to_string(), icon: None, action: search::Action::Menu(i) })
+        .map(|(i, a)| search::Hit { title: a.title.to_string(), detail: a.keys.to_string(), icon: None, action: search::Action::Menu(i), keys: String::new() })
         .collect();
-    search::Results { sections: vec![search::Section { title: "Actions".into(), hits }] }
+    search::Results { sections: vec![search::Section { title: "Actions".into(), hits, grid: false }], note: String::new() }
 }
 
 /// Posts WM_FRAME once per screen refresh while running, so motion keeps
@@ -1351,6 +1670,9 @@ enum Subject {
     Setting,
     Sum(String, String),
     Web(String),
+    Command,
+    /// Text or not, its web address, its file.
+    Clip(bool, Option<String>, Option<String>),
 }
 
 impl Subject {
@@ -1361,32 +1683,9 @@ impl Subject {
             Subject::Setting => actions::Subject::Setting,
             Subject::Sum(a, t) => actions::Subject::Sum { answer: a, typed: t },
             Subject::Web(u) => actions::Subject::Web { url: u },
+            Subject::Command => actions::Subject::Command,
+            Subject::Clip(text, link, file) => actions::Subject::Clip { text: *text, link: link.as_deref(), file: file.as_deref() },
         }
-    }
-}
-
-fn get_clipboard(hwnd: HWND) -> Option<String> {
-    unsafe {
-        if !OpenClipboard(hwnd).as_bool() {
-            return None;
-        }
-        let result = (|| {
-            let data = GetClipboardData(CF_TEXT_UTF16).ok()?;
-            let mem = windows::Win32::Foundation::HGLOBAL(data.0);
-            let p = GlobalLock(mem) as *const u16;
-            if p.is_null() {
-                return None;
-            }
-            let mut n = 0;
-            while *p.add(n) != 0 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            GlobalUnlock(mem);
-            Some(s)
-        })();
-        CloseClipboard();
-        result
     }
 }
 
@@ -1451,19 +1750,39 @@ fn show(hwnd: HWND) {
     });
 }
 
-fn close(hwnd: HWND, restore_focus: bool) {
-    let Some(previous) = with_app(|app| app.close(restore_focus)) else { return };
+/// Close the bar, then do what was chosen (`App::after`).
+fn close(restore_focus: bool) {
+    let Some((previous, after, front, staged)) = with_app(|app| (app.close(restore_focus), app.after.take(), app.previous, app.stage.is_some())) else { return };
     if let Some(p) = previous {
         unsafe {
             SetForegroundWindow(p);
         }
     }
-    let _ = hwnd;
+    match after {
+        Some(After::Do(act)) => commands::run(act, front, staged),
+        Some(After::Paste) if !staged => paste_into(front),
+        _ => {}
+    }
+}
+
+/// Ctrl+V in `window`, once it has the keyboard and no key is held.
+fn paste_into(window: HWND) {
+    let to = window.0;
+    std::thread::spawn(move || unsafe {
+        let held = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+        for _ in 0..60 {
+            if GetForegroundWindow().0 == to && ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_RETURN].into_iter().any(held) {
+                return overview::press(&[VK_CONTROL, VIRTUAL_KEY(b'V' as u16)]);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        info!("not pasted: the app didn't come to the front");
+    });
 }
 
 fn toggle(hwnd: HWND) {
     match with_app(|app| app.state) {
-        Some(State::Shown) => close(hwnd, true),
+        Some(State::Shown) => close(true),
         Some(_) => show(hwnd),
         None => {}
     }
@@ -1489,13 +1808,32 @@ fn modifiers() -> (bool, bool) {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
 }
 
-fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+fn handle_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if vk == VK_RETURN && !alt {
+        // A view button chosen with the arrows; a quick key typed.
+        let here = with_app(|app| {
+            if app.naming.is_some() {
+                app.end_naming(true);
+                return true;
+            }
+            match app.hot.filter(|_| app.bar.buds_out()) {
+                Some(i) => {
+                    app.set_view(search::View::BUTTONS[i]);
+                    true
+                }
+                None => false,
+            }
+        });
+        if here == Some(true) {
+            return true;
+        }
+    }
     // In the actions menu, Enter does the chosen action.
     if vk == VK_RETURN && !ctrl && !alt {
         let chosen = with_app(|app| app.menu.as_ref().and_then(|(l, i)| l.get(*i).map(|a| a.act.clone()))).flatten();
         if let Some(act) = chosen {
             match with_app(|app| app.act(act)).flatten() {
-                Some(restore) => close(hwnd, restore),
+                Some(restore) => close(restore),
                 None => {}
             }
             return true;
@@ -1506,6 +1844,7 @@ fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
         (VK_RETURN, true, false, false) => Some("Ctrl+Enter"),
         (VK_RETURN, true, true, false) => Some("Ctrl+Shift+Enter"),
         (VK_RETURN, false, false, true) => Some("Alt+Enter"),
+        (VK_RETURN, false, true, false) if with_app(|a| a.view == search::View::Clipboard).unwrap_or(false) => Some("Shift+Enter"),
         (v, true, true, false) if v.0 == b'C' as u16 => Some("Ctrl+Shift+C"),
         // Ctrl+C copies the chosen file, unless text is selected to copy.
         (v, true, false, false) if v.0 == b'C' as u16 && with_app(|a| !a.field.has_selection()).unwrap_or(false) => Some("Ctrl+C"),
@@ -1514,7 +1853,7 @@ fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
     if let Some(keys) = keys {
         match with_app(|app| app.shortcut(keys)).flatten() {
             Some(Some(restore)) => {
-                close(hwnd, restore);
+                close(restore);
                 return true;
             }
             Some(None) => return true,
@@ -1524,8 +1863,10 @@ fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
     }
     if vk == VK_RETURN {
         // Open the chosen result; focus goes back only if nothing opened.
-        let restore = with_app(|app| app.open_selected()).flatten().unwrap_or(true);
-        close(hwnd, restore);
+        match with_app(|app| if app.results.is_empty() { Some(true).filter(|_| app.view == search::View::All) } else { app.open_selected() }).flatten() {
+            Some(restore) => close(restore),
+            None => {}
+        }
         return true;
     }
     let result = with_app(|app| {
@@ -1538,7 +1879,7 @@ fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
     .flatten();
     match result {
         Some(true) => {
-            close(hwnd, true);
+            close(true);
             true
         }
         Some(false) => true,
@@ -1566,12 +1907,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_AFTER => {
+            if let Some((Some(After::Do(act)), front, staged)) = with_app(|app| (app.after.take(), app.previous, app.stage.is_some())) {
+                commands::run(act, front, staged);
+            }
+            with_app(|app| {
+                app.searched = None;
+                app.redraw();
+            });
+            LRESULT(0)
+        }
+        WM_CLIPS => {
+            with_app(|app| {
+                if app.state == State::Shown && app.view == search::View::Clipboard && app.naming.is_none() {
+                    app.look_again();
+                }
+            });
+            LRESULT(0)
+        }
         WM_OVERVIEW => {
             overview::toggle();
             LRESULT(0)
         }
         WM_CLOSE_BAR => {
-            close(hwnd, wparam.0 == 1);
+            close(wparam.0 == 1);
             LRESULT(0)
         }
         WM_HIDDEN => {
@@ -1595,7 +1954,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CLOSE => {
             // Alt+F4 closes the bar, not TIDE.
-            close(hwnd, true);
+            close(true);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -1631,13 +1990,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let (ctrl, shift) = modifiers();
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-            if handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), ctrl, shift, alt) {
+            if handle_key(VIRTUAL_KEY(wparam.0 as u16), ctrl, shift, alt) {
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TEST_KEY => {
-            handle_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), lparam.0 & 1 != 0, lparam.0 & 2 != 0, lparam.0 & 4 != 0);
+            handle_key(VIRTUAL_KEY(wparam.0 as u16), lparam.0 & 1 != 0, lparam.0 & 2 != 0, lparam.0 & 4 != 0);
             LRESULT(0)
         }
         WM_CHAR => {
@@ -1666,8 +2025,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse(lparam);
             let outside = with_app(|app| {
+                if let Some(i) = app.bar.bud_at(x, y) {
+                    app.set_view(search::View::BUTTONS[i]);
+                    return false;
+                }
                 if let Some(row) = app.bar.row_at(x, y) {
-                    app.select(row);
+                    app.select(row, false);
                     app.pressed_row = Some(row);
                     return false;
                 }
@@ -1687,7 +2050,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 false
             });
             match outside {
-                Some(true) => close(hwnd, true),
+                Some(true) => close(true),
                 Some(false) => {
                     SetCapture(hwnd);
                 }
@@ -1704,8 +2067,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if (at.x, at.y) != (app.mouse_at.x, app.mouse_at.y) && !app.dragging {
                     app.mouse_at = at;
                     if let Some(row) = app.bar.row_at(x, y) {
-                        app.select(row);
+                        app.select(row, false);
                     }
+                    let over = app.bar.bud_at(x, y);
+                    if over.is_some() {
+                        let mut ask = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        TrackMouseEvent(&mut ask);
+                    }
+                    app.point_at(over);
                 }
                 if app.dragging {
                     let (bx, by, _, _) = app.bar.rect();
@@ -1714,6 +2083,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.redraw();
                 }
             });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| app.point_at(None));
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let notches = (wparam.0 >> 16) as u16 as i16 as f32 / WHEEL_DELTA as f32;
+            with_app(|app| app.wheel(notches));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1726,7 +2104,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             .flatten();
             let _ = ReleaseCapture();
             if let Some(restore) = open {
-                close(hwnd, restore);
+                close(restore);
             }
             LRESULT(0)
         }
@@ -1769,7 +2147,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.asked.remove(&(pixels.icon.clone(), pixels.size));
                 app.bar.add_icon(pixels);
                 if app.state == State::Shown {
-                    app.draw_results();
+                    app.draw_results(false);
                 }
             });
             LRESULT(0)
@@ -1850,7 +2228,7 @@ fn bench_step(hwnd: HWND) {
                     b.openings.push(opening);
                 }
             });
-            close(hwnd, false);
+            close(false);
         }
         _ => {}
     }
@@ -1994,6 +2372,11 @@ fn send_to_running(args: &[String]) -> bool {
                 "left" => (VK_LEFT, 0),
                 "up" => (VK_UP, 0),
                 "down" => (VK_DOWN, 0),
+                "tab" => (VK_TAB, 0),
+                "apps" => (VIRTUAL_KEY(b'1' as u16), 1),
+                "files" => (VIRTUAL_KEY(b'2' as u16), 1),
+                "commands" => (VIRTUAL_KEY(b'3' as u16), 1),
+                "clipboard" => (VIRTUAL_KEY(b'4' as u16), 1),
                 "groupdown" => (VK_DOWN, 1),
                 "right" => (VK_RIGHT, 0),
                 "home" => (VK_HOME, 0),
@@ -2032,6 +2415,8 @@ fn main() -> windows::core::Result<()> {
     if stage_mode {
         // The stand-in desktop always starts the same, and saves nothing.
         prefs::pretend(prefs::Prefs { auto_hide: args.iter().any(|a| a == "--autohide"), ..Default::default() });
+        ON_STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+        system::pretend();
     }
     // Ready by the time the first window wants glass.
     lens::warm();
@@ -2120,11 +2505,17 @@ fn main() -> windows::core::Result<()> {
             results: search::Results::default(),
             file_search: files::FileSearch::start(hwnd, WM_FILES),
             files: Vec::new(),
-            files_for: String::new(),
+            files_for: None,
+            view: search::View::All,
             searched: None,
+            after: None,
+            naming: None,
+            hot: None,
+            valued: None,
             selected: 0,
             asked: Default::default(),
             quick_look: false,
+            clip_look: true,
             preview: preview::Loader::start(hwnd, WM_PREVIEW),
             facts: None,
             menu: None,
@@ -2136,6 +2527,12 @@ fn main() -> windows::core::Result<()> {
             pressed_row: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        clips::tell(hwnd, WM_CLIPS);
+        if stage_mode {
+            clips::pretend();
+        } else if bench.is_none() && prefs::get().clips != 0 {
+            clips::set_on(true);
+        }
         if with_dock {
             let t = Instant::now();
             let started = kit::Kit::new(&dock_device).and_then(|kit| {
@@ -2144,6 +2541,7 @@ fn main() -> windows::core::Result<()> {
                 settings::start(&kit, dock_palette, dock_stage.clone());
                 control::start(&kit, dock_palette, dock_stage.clone())?;
                 overview::start(&kit, dock_palette, dock_stage.clone());
+                banner::start(&kit, dock_palette, dock_stage.clone());
                 if let Some(s) = &dock_stage {
                     snap::pretend(s.area);
                 }

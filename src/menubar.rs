@@ -15,7 +15,8 @@ use crate::dockwin::{self, StageView};
 use crate::kit::{paint, rgba, Kit};
 use crate::menu::{self, Anchor, Pick, Row};
 use crate::prefs::{self, Prefs};
-use crate::{elog, info, lens, power, tasks};
+use crate::signs::{self, Sign};
+use crate::{elog, info, lens, power, tasks, timer};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -89,6 +90,9 @@ mod cmd {
     pub const ALL_FRONT: u32 = 30;
     pub const BATTERY: u32 = 40;
     pub const WIFI: u32 = 41;
+    pub const MINUTE: u32 = 42;
+    pub const MINUTES: u32 = 43;
+    pub const STOP: u32 = 44;
     /// Yes to restarting, shutting down or logging out: + 100.
     pub const SURE: u32 = 100;
     /// 150 on: window places (`snap::SPOTS`).
@@ -180,6 +184,8 @@ enum Slot {
     Search,
     Controls,
     Clock,
+    /// Only while one runs.
+    Timer,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -245,7 +251,7 @@ struct Bar {
     /// What a menu's choice acts on: the app that was in front.
     target: Front,
     /// To repaint only for a change.
-    painted: Option<(String, String, Net, Option<Power>, Option<Slot>, bool, i32)>,
+    painted: Option<(String, String, Net, Option<Power>, Option<Slot>, bool, i32, Option<String>)>,
 }
 
 thread_local! {
@@ -478,11 +484,13 @@ unsafe fn under_float(hwnd: HWND) {
     }
 }
 
-/// Wake when the clock changes next: at the next minute, or second.
+/// Wake when the clock changes next: at the next minute, or second; or
+/// when a timer's seconds do.
 fn next_tick(hwnd: HWND) {
     unsafe {
         let t = GetLocalTime();
         let ms = if prefs::get().seconds { 1000 - (t.wMilliseconds as u32).min(999) } else { 60_000 - (t.wSecond as u32 * 1000 + t.wMilliseconds as u32).min(59_999) };
+        let ms = timer::next_ms().map_or(ms, |n| ms.min(n));
         SetTimer(hwnd, CLOCK_TIMER, ms + 20, None);
     }
 }
@@ -714,17 +722,19 @@ impl Bar {
     }
 
     fn paint(&mut self) {
-        let now = (self.front.name.clone(), self.clock.clone(), self.net, self.power, self.open, self.dark_text, self.window.right - self.window.left);
+        let left = timer::left().map(|t| t.0);
+        let now = (self.front.name.clone(), self.clock.clone(), self.net, self.power, self.open, self.dark_text, self.window.right - self.window.left, left.clone());
         if self.painted.as_ref() == Some(&now) || self.window.right <= self.window.left {
             return;
         }
-        match self.draw() {
+        match self.draw(left) {
             Ok(()) => self.painted = Some(now),
             Err(e) => elog!("menu bar: {}", e.message()),
         }
     }
 
-    fn draw(&mut self) -> Result<()> {
+    /// `timer`: how long is left on it.
+    fn draw(&mut self, timer: Option<String>) -> Result<()> {
         let s = self.scale;
         let (w, h) = ((self.window.right - self.window.left) as f32, (self.window.bottom - self.window.top) as f32);
         let plain = self.kit.format(TEXT * s, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -753,6 +763,12 @@ impl Bar {
             }
         }
         right.push((Slot::Wifi, None, icon(17.0)));
+        if let Some(t) = timer {
+            let (l, _) = word(&t)?;
+            // As wide whatever the digits, so nothing jumps each second.
+            let wide = word(&t.replace(|c: char| c.is_ascii_digit(), "0"))?.1;
+            right.push((Slot::Timer, Some(l), icon(15.0) + wide + 4.0 * s));
+        }
         let mut drawn: Vec<(Slot, Option<IDWriteTextLayout>, f32, f32)> = Vec::new();
         let mut x = EDGE * s;
         for (slot, l, sw) in left {
@@ -796,6 +812,12 @@ impl Bar {
                         dc.DrawLine(D2D_POINT_2F { x: x + d, y: y + d }, D2D_POINT_2F { x: x + d + 3.4 * s, y: y + d + 3.4 * s }, &ink, 1.9 * s, None);
                     }
                     Slot::Controls => controls_icon(dc, &ink, cx, cy, s),
+                    Slot::Timer => {
+                        signs::glyph(dc, Sign::Timer, &ink, x + (ICON_PAD + 7.5) * s, cy, 0.68 * s)?;
+                        if let Some(l) = text {
+                            dc.DrawTextLayout(D2D_POINT_2F { x: (x + (ICON_PAD + 19.0) * s).round(), y: 0.0 }, l, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                    }
                     _ => {
                         if let Some(l) = text {
                             dc.DrawTextLayout(D2D_POINT_2F { x: (x + PAD * s).round(), y: 0.0 }, l, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -891,6 +913,17 @@ impl Bar {
                     Row::off(if p.charging { "Power source: power adapter" } else { "Power source: battery" }),
                     Row::Line,
                     Row::item("Battery Settings…", cmd::BATTERY),
+                ]
+            }
+            Slot::Timer => {
+                let label = timer::left()?.1;
+                vec![
+                    Row::off(if label.is_empty() { "Timer".into() } else { label }),
+                    Row::Line,
+                    Row::item("Add 1 Minute", cmd::MINUTE),
+                    Row::item("Add 5 Minutes", cmd::MINUTES),
+                    Row::Line,
+                    Row::item("Stop Timer", cmd::STOP),
                 ]
             }
             Slot::Search | Slot::Controls | Slot::Clock => return None,
@@ -1073,14 +1106,27 @@ pub fn controls_at() -> Option<i32> {
     with(|b| b.slots.iter().find(|s| s.0 == Slot::Controls).map(|(_, x, w)| b.window.left + (x + w / 2.0) as i32)).flatten()
 }
 
+/// The timer started, stopped or got more time.
+pub fn ticked() {
+    with(|b| {
+        b.paint();
+        next_tick(b.hwnd);
+    });
+}
+
+/// Ask, then do it.
+pub fn ask_first(how: power::End) {
+    match how {
+        power::End::Restart => ask("Restart your PC now?", "Restart", cmd::RESTART),
+        power::End::ShutDown => ask("Shut down your PC now?", "Shut Down", cmd::SHUT_DOWN),
+        power::End::LogOut => ask("Log out now?", "Log Out", cmd::LOG_OUT),
+    }
+}
+
 /// "Are you sure?", in the middle of the screen.
 fn ask(question: &str, yes: &str, id: u32) {
-    let Some((at, scale)) = with(|b| {
-        let (m, _) = dockwin::main_display();
-        (Anchor::Above((m.left + m.right) / 2, (m.top + m.bottom) / 2), b.scale)
-    }) else {
-        return;
-    };
+    let (m, scale) = dockwin::main_display();
+    let at = Anchor::Above((m.left + m.right) / 2, (m.top + m.bottom) / 2);
     let rows = vec![Row::Title(question.into()), Row::Line, Row::item(yes, id + cmd::SURE), Row::item("Cancel", 0)];
     menu::open(rows, at, scale, on_pick);
 }
@@ -1095,7 +1141,7 @@ fn on_pick(p: Pick) {
         }
         return;
     };
-    let Some(f) = with(|b| b.target.clone()) else { return };
+    let f = with(|b| b.target.clone()).unwrap_or_default();
     let one = [f.hwnd];
     match id {
         cmd::ABOUT => crate::launch("ms-settings:about".into()),
@@ -1108,9 +1154,12 @@ fn on_pick(p: Pick) {
         cmd::TASKBAR => dockwin::set_taskbar(!crate::taskbar::wanted()),
         cmd::SLEEP => power::sleep(),
         cmd::LOCK => power::lock(),
-        cmd::RESTART => ask("Restart your PC now?", "Restart", id),
-        cmd::SHUT_DOWN => ask("Shut down your PC now?", "Shut Down", id),
-        cmd::LOG_OUT => ask("Log out now?", "Log Out", id),
+        cmd::RESTART => ask_first(power::End::Restart),
+        cmd::SHUT_DOWN => ask_first(power::End::ShutDown),
+        cmd::LOG_OUT => ask_first(power::End::LogOut),
+        cmd::MINUTE => timer::add(60),
+        cmd::MINUTES => timer::add(300),
+        cmd::STOP => timer::stop(),
         x if x == cmd::RESTART + cmd::SURE => power::end(power::End::Restart),
         x if x == cmd::SHUT_DOWN + cmd::SURE => power::end(power::End::ShutDown),
         x if x == cmd::LOG_OUT + cmd::SURE => power::end(power::End::LogOut),
@@ -1214,9 +1263,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TIMER => {
             next_tick(hwnd);
-            let minute = !prefs::get().seconds || GetLocalTime().wSecond == 0;
+            let minute = !(prefs::get().seconds || timer::running()) || GetLocalTime().wSecond == 0;
             with(|b| {
-                if minute {
+                if minute || b.stage.is_some() {
                     b.look_at_system();
                 } else {
                     b.clock = clock(&prefs::get());

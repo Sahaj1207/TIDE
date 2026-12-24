@@ -63,7 +63,8 @@ impl FileSearch {
         FileSearch { pending }
     }
 
-    /// Search for `query`, replacing any search still waiting.
+    /// Search for `query` (empty: the files changed last), replacing any
+    /// search still waiting.
     pub fn search(&self, query: &str) {
         let (lock, wake) = &*self.pending;
         if let Ok(mut p) = lock.lock() {
@@ -91,7 +92,7 @@ fn run(hwnd: HWND, message: u32, pending: Arc<(Mutex<Pending>, Condvar)>) {
             p.query.take().unwrap()
         };
         let words = words(&query);
-        if words.is_empty() {
+        if words.is_empty() && !query.is_empty() {
             continue;
         }
         if index.is_none() {
@@ -100,6 +101,19 @@ fn run(hwnd: HWND, message: u32, pending: Arc<(Mutex<Pending>, Condvar)>) {
         let Some(ix) = index.as_ref() else { continue };
         let newer = || pending.0.lock().map(|p| p.query.is_some()).unwrap_or(false);
 
+        if query.is_empty() {
+            // Nothing typed: what was worked on lately.
+            let t = std::time::Instant::now();
+            match ix.query(RECENT, false) {
+                Ok(hits) => post(hwnd, message, &query, &hits),
+                Err(e) => {
+                    crate::elog!("recent files failed: {}", e.message());
+                    index = None;
+                }
+            }
+            crate::info!("files: recent {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+            continue;
+        }
         let t = std::time::Instant::now();
         let mut hits = match ix.query(&by_name(&words), false) {
             Ok(h) => h,
@@ -145,6 +159,9 @@ fn words(query: &str) -> Vec<String> {
 }
 
 const COLUMNS: &str = "System.ItemPathDisplay, System.FileName, System.ItemType";
+
+/// Documents, pictures, music, films and the like, the newest first.
+const RECENT: &str = "SELECT TOP 80 System.ItemPathDisplay, System.FileName, System.ItemType FROM SystemIndex WHERE SCOPE='file:' AND System.Kind = SOME ARRAY['document', 'picture', 'video', 'music', 'note'] ORDER BY System.DateModified DESC";
 
 /// Every word starts a word of the file's name; newest first.
 fn by_name(words: &[String]) -> String {
@@ -285,6 +302,27 @@ impl Index {
         }
         Ok(hits)
     }
+}
+
+/// For the test stage, whose pictures get shared: files of no one's, that
+/// only have these names.
+pub fn pretend(query: &str) -> Vec<FileHit> {
+    let dir = std::env::temp_dir().join("TIDE stage");
+    let _ = std::fs::create_dir_all(&dir);
+    let names = ["Tide tables.txt", "Beach house.bmp", "Harbour map.png", "Sailing course.html", "Waves.wav", "Packing list.txt", "Coast walk.jpg", "Boat repairs.rtf", "Sunrise.gif", "Letters.zip", "Lighthouse.svg", "Weather log.csv"];
+    let words = words(query).iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    names
+        .iter()
+        .filter(|n| words.iter().all(|w| n.to_lowercase().split([' ', '.']).any(|p| p.starts_with(w.as_str()))))
+        .enumerate()
+        .map(|(i, n)| {
+            let path = dir.join(n);
+            if !path.exists() {
+                let _ = std::fs::write(&path, b"");
+            }
+            FileHit { name: n.to_string(), path: path.to_string_lossy().into(), folder: false, by_content: false, recency: i }
+        })
+        .collect()
 }
 
 #[cfg(test)]

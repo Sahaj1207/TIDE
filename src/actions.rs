@@ -17,6 +17,16 @@ pub enum Act {
     /// Installed apps, in Settings.
     Uninstall,
     Calculator,
+    /// Paste the kept copy into the app before, without its fonts.
+    PastePlain,
+    /// Put the kept copy on the clipboard; forget it; forget them all.
+    CopyClip,
+    RemoveClip,
+    ClearClips,
+    Link(String),
+    /// Choose what to type to have this first, or no longer.
+    QuickKey,
+    NoQuickKey,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +48,10 @@ pub enum Subject<'a> {
     Setting,
     Sum { answer: &'a str, typed: &'a str },
     Web { url: &'a str },
+    /// One of TIDE's own actions.
+    Command,
+    /// A kept copy: its web address or its file, if it's one.
+    Clip { text: bool, link: Option<&'a str>, file: Option<&'a str> },
 }
 
 pub fn for_subject(s: &Subject) -> Vec<Action> {
@@ -76,6 +90,23 @@ pub fn for_subject(s: &Subject) -> Vec<Action> {
             a("Copy Sum", "", Act::CopyText(format!("{typed} = {answer}"))),
             a("Open Calculator", "", Act::Calculator),
         ],
+        Subject::Command => vec![a("Do It", "Enter", Act::Open)],
+        Subject::Clip { text, link, file } => {
+            let mut v = vec![a("Paste", "Enter", Act::Open)];
+            if text {
+                v.push(a("Paste as Plain Text", "Shift+Enter", Act::PastePlain));
+            }
+            v.push(a("Copy", "Ctrl+C", Act::CopyClip));
+            if let Some(url) = link {
+                v.push(a("Open Link", "Ctrl+Enter", Act::Link(url.into())));
+            }
+            if let Some(path) = file {
+                v.push(a("Show in Explorer", "Ctrl+Enter", Act::Reveal(path.into())));
+            }
+            v.push(a("Delete", "Delete", Act::RemoveClip));
+            v.push(a("Clear Clipboard History", "", Act::ClearClips));
+            v
+        }
         Subject::Web { url } => vec![a("Search the Web", "Enter", Act::Open), a("Copy Link", "Ctrl+Shift+C", Act::CopyText(url.into()))],
     }
 }

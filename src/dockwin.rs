@@ -1646,15 +1646,17 @@ fn on_pick(p: Pick) {
         Some(After::Hide(wins)) => hide_windows(&wins),
         Some(After::Settings) => crate::settings::open(crate::settings::DOCK),
         Some(After::Overview(w)) => crate::overview::open(Some(w)),
-        // Windows asks first, as the Mac does.
-        Some(After::EmptyBin) => {
-            std::thread::spawn(|| unsafe {
-                let _ = SHEmptyRecycleBinW(HWND(0), PCWSTR::null(), 0);
-            });
-        }
+        Some(After::EmptyBin) => empty_bin(),
         Some(After::QuitTide) => crate::quit(),
         None => {}
     }
+}
+
+/// Windows asks first, as the Mac does.
+pub fn empty_bin() {
+    std::thread::spawn(|| unsafe {
+        let _ = SHEmptyRecycleBinW(HWND(0), PCWSTR::null(), 0);
+    });
 }
 
 /// Hide Windows' taskbar while TIDE runs, or show it again.

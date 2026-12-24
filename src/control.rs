@@ -750,7 +750,7 @@ impl Pen<'_> {
     }
 }
 
-fn bluetooth_icon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
+pub fn bluetooth_icon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     let (w, h) = (4.6, 9.0);
     for (x0, y0, x1, y1) in [(0.0, -h, 0.0, h), (0.0, -h, w, -h / 2.0), (w, -h / 2.0, -w, h / 2.0), (0.0, h, w, h / 2.0), (w, h / 2.0, -w, -h / 2.0)] {
         p.line(x + x0, y + y0, x + x1, y + y1, 1.7, b);
@@ -759,7 +759,7 @@ fn bluetooth_icon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<(
 }
 
 /// A cup of coffee, for staying awake.
-fn cup(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
+pub fn cup(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     p.round(x - 8.5, y - 3.0, 13.0, 10.5, 3.4, b);
     p.round(x - 8.5, y - 3.0, 13.0, 4.0, 0.6, b);
     p.arc(x + 4.8, y + 1.4, 3.3, -80.0, 80.0, 1.7, b)?;
@@ -770,7 +770,7 @@ fn cup(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
 }
 
 /// Half light, half dark; the filled half turns as `on` goes to 1.
-fn half_moon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32, on: f32) -> Result<()> {
+pub fn half_moon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32, on: f32) -> Result<()> {
     let r = 10.5;
     p.circle(x, y, r, 1.8, b);
     unsafe {
@@ -790,7 +790,7 @@ fn half_moon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32, on: f32) -> Resu
 }
 
 /// Four corners around a circle: a picture of the screen.
-fn viewfinder(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) {
+pub fn viewfinder(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) {
     let (w, h, l) = (11.0, 9.0, 4.5);
     for sx in [-1.0f32, 1.0] {
         for sy in [-1.0f32, 1.0] {
@@ -802,7 +802,7 @@ fn viewfinder(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) {
 }
 
 /// The display's sun, its rays longer when brighter.
-fn sun(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32, k: f32) {
+pub fn sun(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32, k: f32) {
     p.disc(x, y, 3.6 * k, b);
     for i in 0..8 {
         let (s, c) = (i as f32 * 45.0f32).to_radians().sin_cos();
@@ -832,7 +832,7 @@ pub fn overview_icon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) {
 }
 
 /// Two screens, one behind the other: show this one elsewhere.
-fn cast(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
+pub fn cast(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     p.ring(x - 6.0, y - 3.0, 17.0, 11.5, 2.6, 1.7, b);
     p.line(x - 9.5, y + 4.0, x - 9.9, y + 4.0, 1.7, b);
     p.line(x - 11.0, y + 2.4, x - 11.0, y - 5.9, 1.7, b);
@@ -841,7 +841,7 @@ fn cast(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     p.arc(x + 3.4, y - 5.9, 2.6, 270.0, 355.0, 1.7, b)
 }
 
-fn padlock(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
+pub fn padlock(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     p.round(x - 7.5, y - 1.5, 15.0, 11.5, 2.8, b);
     p.arc(x, y - 4.6, 4.8, 180.0, 360.0, 2.0, b)?;
     p.line(x - 4.8, y - 4.6, x - 4.8, y - 1.0, 2.0, b);
@@ -1005,6 +1005,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_CONTROL_NEWS => {
             with(|c| c.news());
+            crate::system_news();
             LRESULT(0)
         }
         WM_CONTROL_TOGGLE => {

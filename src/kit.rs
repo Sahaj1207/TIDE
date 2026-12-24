@@ -7,7 +7,7 @@ use windows::Foundation::{Size, TimeSpan};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -179,6 +179,24 @@ pub fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceCon
     }
 }
 
+/// Draw only what's inside `part` (px) again; the rest stays. `f` draws as
+/// if it drew everything.
+pub fn paint_part(surface: &CompositionDrawingSurface, part: RECT, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
+    unsafe {
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut offset = POINT::default();
+        let dc: ID2D1DeviceContext = interop.BeginDraw(Some(&part), &mut offset)?;
+        dc.SetTransform(&Matrix3x2::translation((offset.x - part.left) as f32, (offset.y - part.top) as f32));
+        dc.PushAxisAlignedClip(&D2D_RECT_F { left: part.left as f32, top: part.top as f32, right: part.right as f32, bottom: part.bottom as f32 }, D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let r = f(&dc);
+        dc.PopAxisAlignedClip();
+        let end = interop.EndDraw();
+        r.and(end)
+    }
+}
+
 /// Core Animation's ease-in-out, cubic-bezier(.42, 0, .58, 1): progress at
 /// time `t` (both 0 to 1).
 pub fn ease_in_out(t: f32) -> f32 {
@@ -199,15 +217,23 @@ pub fn ease_in_out(t: f32) -> f32 {
 /// TIDE Settings' own icon, filling `size` px: a gear on a grey tile, as on
 /// a Mac.
 pub fn settings_icon(dc: &ID2D1DeviceContext, size: f32) -> Result<()> {
+    tile(dc, 0.0, 0.0, size, rgba(0.64, 0.65, 0.68, 1.0), rgba(0.36, 0.37, 0.40, 1.0))?;
     unsafe {
-        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.64, 0.65, 0.68, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.36, 0.37, 0.40, 1.0) }];
-        let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F::default(), endPoint: D2D_POINT_2F { x: 0.0, y: size } };
-        let fill = dc.CreateLinearGradientBrush(&line, None, &stops)?;
-        let r = size * 0.225;
-        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: size, bottom: size }, radiusX: r, radiusY: r }, &fill);
         let ink = dc.CreateSolidColorBrush(&rgba(0.97, 0.97, 0.98, 1.0), None)?;
         gear(dc, &ink, size / 2.0, size / 2.0, size * 0.34);
+    }
+    Ok(())
+}
+
+/// An icon's tile, `size` px at (x, y), from `top` to `bottom` colour.
+pub fn tile(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32, top: D2D1_COLOR_F, bottom: D2D1_COLOR_F) -> Result<()> {
+    unsafe {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom }];
+        let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x, y }, endPoint: D2D_POINT_2F { x, y: y + size } };
+        let fill = dc.CreateLinearGradientBrush(&line, None, &stops)?;
+        let r = size * 0.225;
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size }, radiusX: r, radiusY: r }, &fill);
         Ok(())
     }
 }
