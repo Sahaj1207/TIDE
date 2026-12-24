@@ -52,7 +52,19 @@ pub struct Prefs {
     pub gaps: bool,
     /// How long what's copied is kept: see `CLIPS`.
     pub clips: u8,
+    /// How app icons look: see `ICONS`.
+    pub icons: u8,
+    /// What's switched on or chosen, and tinted icons: see `COLORS`.
+    pub color: u8,
+    /// The icons on the desktop look the same way.
+    pub desk_icons: bool,
+    /// Widgets on the desktop, and which.
+    pub widgets: bool,
+    pub widget: [bool; WIDGETS.len()],
 }
+
+/// The widgets, by their settings' names.
+pub const WIDGETS: [&str; 5] = ["wclock", "wcalendar", "wbattery", "wmusic", "wpc"];
 
 pub const SIZE: (f32, f32) = (32.0, 112.0);
 pub const PEAK: (f32, f32) = (1.05, 2.0);
@@ -74,10 +86,39 @@ pub const CORNER: [&str; 5] = ["Off", "Top left", "Top right", "Bottom left", "B
 /// How long Search's Clipboard view keeps things.
 pub const CLIPS: [&str; 4] = ["Off", "30 minutes", "8 hours", "7 days"];
 
+/// How app icons look. All but the first are on a Mac's tile (style.rs).
+pub const ICONS: [&str; 5] = ["Windows\u{2019}", "Default", "Dark", "Clear", "Tinted"];
+
+/// macOS' accent colours; the first is Windows' own accent.
+pub const COLORS: [&str; 9] = ["Auto", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"];
+pub const COLOR_VALUES: [[u8; 3]; 9] = [[0, 122, 255], [0, 122, 255], [175, 82, 222], [255, 45, 100], [255, 66, 58], [255, 149, 0], [255, 200, 0], [48, 200, 80], [142, 142, 147]];
+
+/// What a theme sets, all at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    pub look: u8,
+    pub icons: u8,
+    pub color: u8,
+    pub tint: f32,
+}
+
+/// The themes' names, the last one the user's own: whatever they last chose
+/// that's none of the others.
+pub const THEMES: [&str; 7] = ["Mac", "Midnight", "Crystal", "Sunset", "Rose", "Windows", "Yours"];
+pub const YOURS: usize = 6;
+const PRESETS: [Theme; YOURS] = [
+    Theme { look: 0, icons: 1, color: 0, tint: 0.45 },
+    Theme { look: 2, icons: 2, color: 1, tint: 0.65 },
+    Theme { look: 0, icons: 3, color: 0, tint: 0.2 },
+    Theme { look: 2, icons: 4, color: 5, tint: 0.45 },
+    Theme { look: 1, icons: 4, color: 3, tint: 0.45 },
+    Theme { look: 0, icons: 0, color: 0, tint: 0.45 },
+];
+
 /// Every setting's name, as in the file and `tide --set NAME VALUE`.
-pub const NAMES: [&str; 25] = [
+pub const NAMES: [&str; 34] = [
     "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
-    "overview", "corner", "snap", "gaps", "clips",
+    "overview", "corner", "snap", "gaps", "clips", "icons", "color", "deskicons", "widgets", "wclock", "wcalendar", "wbattery", "wmusic", "wpc",
 ];
 
 impl Default for Prefs {
@@ -108,6 +149,11 @@ impl Default for Prefs {
             snap: true,
             gaps: true,
             clips: 0,
+            icons: 1,
+            color: 0,
+            desk_icons: false,
+            widgets: false,
+            widget: [true, true, true, true, false],
         }
     }
 }
@@ -142,7 +188,11 @@ impl Prefs {
             "snap" => b(self.snap),
             "gaps" => b(self.gaps),
             "clips" => self.clips as f32,
-            _ => 0.0,
+            "icons" => self.icons as f32,
+            "color" => self.color as f32,
+            "deskicons" => b(self.desk_icons),
+            "widgets" => b(self.widgets),
+            _ => WIDGETS.iter().position(|w| *w == name).map_or(0.0, |i| b(self.widget[i])),
         }
     }
 
@@ -160,7 +210,7 @@ impl Prefs {
             "peak" => self.peak = within(PEAK),
             "wait" => self.wait = within(WAIT),
             "tint" => self.tint = within(TINT),
-            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" | "overview" | "corner" | "clips" => {
+            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" | "overview" | "corner" | "clips" | "icons" | "color" => {
                 let (place, list): (&mut u8, &[&str]) = match name {
                     "attention" => (&mut self.attention, &ATTENTION),
                     "clock" => (&mut self.clock, &CLOCK),
@@ -170,6 +220,8 @@ impl Prefs {
                     "overview" => (&mut self.overview, &OVERVIEW),
                     "corner" => (&mut self.corner, &CORNER),
                     "clips" => (&mut self.clips, &CLIPS),
+                    "icons" => (&mut self.icons, &ICONS),
+                    "color" => (&mut self.color, &COLORS),
                     _ => (&mut self.shortcut, &SHORTCUT),
                 };
                 match one_of(list) {
@@ -190,7 +242,12 @@ impl Prefs {
             "files" => self.files = on,
             "snap" => self.snap = on,
             "gaps" => self.gaps = on,
-            _ => return false,
+            "deskicons" => self.desk_icons = on,
+            "widgets" => self.widgets = on,
+            _ => match WIDGETS.iter().position(|w| *w == name) {
+                Some(i) => self.widget[i] = on,
+                None => return false,
+            },
         }
         true
     }
@@ -203,6 +260,20 @@ impl Prefs {
     /// The glass shows the screen behind it as it changes.
     pub fn liquid(&self) -> bool {
         self.glass == 0
+    }
+
+    pub fn theme(&self) -> Theme {
+        Theme { look: self.look, icons: self.icons, color: self.color, tint: self.tint }
+    }
+
+    pub fn dressed(&self, t: Theme) -> Prefs {
+        Prefs { look: t.look, icons: t.icons, color: t.color, tint: t.tint, ..*self }
+    }
+
+    /// Which of `THEMES` this is.
+    pub fn theme_now(&self) -> usize {
+        let now = self.theme();
+        PRESETS.iter().position(|t| *t == now).unwrap_or(YOURS)
     }
 
     fn parse(text: &str) -> Prefs {
@@ -230,6 +301,8 @@ struct Now {
     prefs: Prefs,
     /// The test stage: nothing is read or saved.
     pretend: bool,
+    /// The user's own theme, once read.
+    yours: Option<Option<Theme>>,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -238,23 +311,51 @@ fn file() -> std::path::PathBuf {
     crate::index::usage_path().with_file_name("prefs.tsv")
 }
 
+fn own_theme() -> std::path::PathBuf {
+    file().with_file_name("theme.tsv")
+}
+
+fn parse_theme(text: &str) -> Option<Theme> {
+    let v: Vec<f32> = text.trim().split('\t').filter_map(|v| v.parse().ok()).collect();
+    let mut p = Prefs::default();
+    let all = v.len() == 4 && ["look", "icons", "color", "tint"].iter().zip(&v).all(|(n, v)| p.set(n, *v));
+    all.then(|| p.theme())
+}
+
+/// A theme by its place in `THEMES`; the user's own, once there is one.
+pub fn theme(i: usize) -> Option<Theme> {
+    if let Some(t) = PRESETS.get(i) {
+        return Some(*t);
+    }
+    get();
+    let mut now = NOW.lock().ok()?;
+    *now.as_mut()?.yours.get_or_insert_with(|| parse_theme(&std::fs::read_to_string(own_theme()).ok()?))
+}
+
 /// Use these and leave the user's own settings alone.
 pub fn pretend(prefs: Prefs) {
     if let Ok(mut now) = NOW.lock() {
-        *now = Some(Now { prefs, pretend: true });
+        *now = Some(Now { prefs, pretend: true, yours: Some(None) });
     }
 }
 
 pub fn get() -> Prefs {
     let Ok(mut now) = NOW.lock() else { return Prefs::default() };
-    now.get_or_insert_with(|| Now { prefs: std::fs::read_to_string(file()).map(|t| Prefs::parse(&t)).unwrap_or_default(), pretend: false }).prefs
+    now.get_or_insert_with(|| Now { prefs: std::fs::read_to_string(file()).map(|t| Prefs::parse(&t)).unwrap_or_default(), pretend: false, yours: None }).prefs
 }
 
 /// Use these from now on; `keep`: next time too.
 pub fn put(p: Prefs, keep: bool) {
     let Ok(mut now) = NOW.lock() else { return };
-    let pretend = now.as_ref().is_some_and(|n| n.pretend);
-    *now = Some(Now { prefs: p, pretend });
+    let (pretend, mut yours) = now.as_ref().map_or((false, None), |n| (n.pretend, n.yours));
+    if keep && p.theme_now() == YOURS {
+        yours = Some(Some(p.theme()));
+        if !pretend {
+            let t = p.theme();
+            let _ = std::fs::write(own_theme(), format!("{}\t{}\t{}\t{}\n", t.look, t.icons, t.color, t.tint));
+        }
+    }
+    *now = Some(Now { prefs: p, pretend, yours });
     if keep && !pretend {
         if let Err(e) = std::fs::write(file(), p.text()) {
             crate::elog!("couldn't save the settings: {e}");
@@ -285,6 +386,24 @@ mod tests {
         }
         assert_eq!(Prefs::parse(&p.text()), p);
         assert_eq!(Prefs::parse(""), Prefs::default());
+    }
+
+    #[test]
+    fn a_theme_sets_its_part_and_is_known_again() {
+        let mine = Prefs { size: 48.0, glass: 1, dots: false, ..Prefs::default() };
+        assert_eq!(Prefs::default().theme_now(), 0, "it comes as a Mac");
+        for i in 0..YOURS {
+            let t = theme(i).unwrap();
+            let p = mine.dressed(t);
+            assert_eq!(p.theme_now(), i, "{}", THEMES[i]);
+            assert!(p.size == 48.0 && p.glass == 1 && !p.dots, "the rest stays");
+            assert!(t.look < 3 && (t.icons as usize) < ICONS.len() && (t.color as usize) < COLORS.len());
+            assert_eq!(Prefs::parse(&p.text()).theme_now(), i, "after saving, too");
+        }
+        assert_eq!(Prefs { icons: 2, ..mine }.theme_now(), YOURS);
+        assert_eq!(parse_theme("2\t4\t7\t0.3\n"), Some(Theme { look: 2, icons: 4, color: 7, tint: 0.3 }));
+        assert_eq!(parse_theme("2\t9\t7\t0.3"), None);
+        assert_eq!(parse_theme(""), None);
     }
 
     #[test]

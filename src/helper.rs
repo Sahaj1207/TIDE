@@ -7,10 +7,13 @@
 //! ended a few seconds after the last answer. Its memory goes with it, and a
 //! plug-in that crashes takes only the helper along.
 //!
-//! What's asked:  id u32, kind u8, size u32, length u32, text (UTF-8).
+//! What's asked:  id u32, kind u8, size u32, style 6 bytes, and two texts,
+//!                each its length u32 and UTF-8: the icon's place, and the
+//!                picture chosen for it, or nothing.
 //! What's answered: id u32, length u32, bytes (pixels, or the list of apps).
 
 use crate::index::{self, Icon, Pixels, Raw};
+use crate::style::{self, Style};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -31,7 +34,8 @@ const NO_WINDOW: u32 = 0x0800_0000;
 pub enum What {
     /// Everything in Start.
     Apps,
-    Icon(Icon, u32),
+    /// An icon at a size, in a style, or a chosen picture in its place.
+    Icon(Icon, u32, Style, Option<String>),
 }
 
 /// Something asked for, and where its answer goes: a window and a message,
@@ -172,7 +176,7 @@ fn keep(notes: Receiver<Note>, back: Sender<Note>) {
         }
         for a in asked {
             // What was copied is in this copy's memory only.
-            let own = matches!(a.what, What::Icon(Icon::Clip(_) | Icon::Own | Icon::Sign(_), _));
+            let own = matches!(a.what, What::Icon(Icon::Clip(_) | Icon::Own | Icon::Sign(_), ..));
             match helper.as_mut() {
                 Some(h) if !own => {
                     ids = ids.wrapping_add(1);
@@ -199,7 +203,11 @@ fn give(a: Asked, bytes: Vec<u8>) {
     unsafe {
         match a.what {
             What::Apps => post(a.hwnd, a.msg, index::items(unpack(&bytes))),
-            What::Icon(icon, size) => {
+            What::Icon(icon, size, look, own) => {
+                // It's to look another way by now: that's been asked for.
+                if look != style::of(&icon) || own != style::own_picture(&icon) {
+                    return;
+                }
                 let whole = bytes.len() == (size * size * 4) as usize;
                 post(a.hwnd, a.msg, Pixels { icon, size, bgra: if whole { bytes } else { Vec::new() } });
             }
@@ -210,7 +218,7 @@ fn give(a: Asked, bytes: Vec<u8>) {
 fn work(what: &What) -> Vec<u8> {
     match what {
         What::Apps => pack(&index::apps()),
-        What::Icon(icon, size) => index::load_icon(icon, *size).unwrap_or_default(),
+        What::Icon(icon, size, look, own) => index::load_styled(icon, *size, *look, own.as_deref()).unwrap_or_default(),
     }
 }
 
@@ -248,19 +256,27 @@ pub fn serve() -> ! {
 }
 
 fn question(id: u32, what: &What) -> Vec<u8> {
-    let (kind, size, text) = match what {
-        What::Apps => (0u8, 0, ""),
-        What::Icon(Icon::App(t), size) => (1, *size, t.as_str()),
-        What::Icon(Icon::File(t), size) => (2, *size, t.as_str()),
-        What::Icon(Icon::Item(t), size) => (3, *size, t.as_str()),
-        What::Icon(_, size) => (4, *size, ""),
+    let (kind, size, look, text, own) = match what {
+        What::Apps => (0u8, 0, Style::default(), "", None),
+        What::Icon(icon, size, look, own) => {
+            let (kind, text) = match icon {
+                Icon::App(t) => (1, t.as_str()),
+                Icon::File(t) => (2, t.as_str()),
+                Icon::Item(t) => (3, t.as_str()),
+                _ => (4, ""),
+            };
+            (kind, *size, *look, text, own.as_deref())
+        }
     };
-    let mut out = Vec::with_capacity(13 + text.len());
+    let mut out = Vec::with_capacity(22 + text.len());
     out.extend(id.to_le_bytes());
     out.push(kind);
     out.extend(size.to_le_bytes());
-    out.extend((text.len() as u32).to_le_bytes());
-    out.extend(text.as_bytes());
+    out.extend(look.bytes());
+    for t in [text, own.unwrap_or("")] {
+        out.extend((t.len() as u32).to_le_bytes());
+        out.extend(t.as_bytes());
+    }
     out
 }
 
@@ -275,16 +291,22 @@ fn asked(from: &mut impl Read) -> std::io::Result<(u32, What)> {
     let mut kind = [0u8; 1];
     from.read_exact(&mut kind)?;
     let size = number(from)?;
-    let mut text = vec![0u8; number(from)? as usize];
-    from.read_exact(&mut text)?;
-    let text = String::from_utf8_lossy(&text).into_owned();
-    let what = match kind[0] {
-        0 => What::Apps,
-        1 => What::Icon(Icon::App(text), size),
-        2 => What::Icon(Icon::File(text), size),
-        3 => What::Icon(Icon::Item(text), size),
-        _ => What::Icon(Icon::Own, size),
+    let mut look = [0u8; 6];
+    from.read_exact(&mut look)?;
+    let mut words = || -> std::io::Result<String> {
+        let mut text = vec![0u8; number(from)? as usize];
+        from.read_exact(&mut text)?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
     };
+    let (text, own) = (words()?, Some(words()?).filter(|t| !t.is_empty()));
+    let icon = match kind[0] {
+        0 => return Ok((id, What::Apps)),
+        1 => Icon::App(text),
+        2 => Icon::File(text),
+        3 => Icon::Item(text),
+        _ => Icon::Own,
+    };
+    let what = What::Icon(icon, size, Style::from(look), own);
     Ok((id, what))
 }
 
@@ -324,11 +346,12 @@ mod tests {
     #[test]
     fn a_question_arrives_whole() {
         let icon = Icon::File("C:\\Bücher\\一.pdf".into());
-        let mut bytes = question(7, &What::Icon(icon.clone(), 70));
+        let look = Style { tile: true, look: 2, light: false, tint: [9, 8, 7] };
+        let mut bytes = question(7, &What::Icon(icon.clone(), 70, look, Some("C:\\ü.png".into())));
         bytes.extend(question(8, &What::Apps));
         let mut from = &bytes[..];
         let (id, what) = asked(&mut from).unwrap();
-        assert!(id == 7 && matches!(what, What::Icon(i, 70) if i == icon));
+        assert!(id == 7 && matches!(what, What::Icon(i, 70, l, o) if i == icon && l == look && o.as_deref() == Some("C:\\ü.png")));
         assert!(matches!(asked(&mut from).unwrap(), (8, What::Apps)));
         assert!(asked(&mut from).is_err());
     }

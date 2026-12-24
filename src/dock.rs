@@ -971,6 +971,20 @@ impl Dock {
         out
     }
 
+    /// Icons look another way now: ask for them all again. What's there stays
+    /// until the new one comes.
+    pub fn restyle(&mut self) {
+        self.surfaces.clear();
+        self.icon_pixels.clear();
+        for t in &mut self.tiles {
+            for p in [&mut t.small, &mut t.big].into_iter().flatten() {
+                p.0 = 0;
+            }
+            t.shown = Shown::Nothing;
+        }
+        self.dirty = true;
+    }
+
     /// Drop pictures drawn for sizes no longer used.
     fn forget_old_art(&mut self) {
         let (small, big) = self.icon_sizes();

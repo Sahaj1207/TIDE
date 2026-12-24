@@ -1383,6 +1383,12 @@ impl Bar {
         self.icon_pixels.retain(|(_, size), _| *size == row);
     }
 
+    /// Icons look another way now: ask for them again when they're shown.
+    pub fn restyle(&mut self) {
+        self.bitmaps.retain(|(icon, _), _| crate::style::app_key(icon).is_none());
+        self.icon_pixels.clear();
+    }
+
     /// An icon or picture arrived from the worker.
     pub fn add_icon(&mut self, pixels: Pixels) {
         self.fresh.insert(pixels.icon.clone());

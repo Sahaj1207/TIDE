@@ -105,7 +105,8 @@ impl Worker {
     }
 
     pub fn icon(&self, icon: Icon, size: u32) {
-        helper::ask(helper::What::Icon(icon, size), self.hwnd, self.icon_msg);
+        let (look, own) = (crate::style::of(&icon), crate::style::own_picture(&icon));
+        helper::ask(helper::What::Icon(icon, size, look, own), self.hwnd, self.icon_msg);
     }
 }
 
@@ -290,6 +291,64 @@ fn settings() -> Vec<Item> {
             Item { name: name.to_string(), kind: Kind::Setting, target: format!("ms-settings:{page}"), names, program: None }
         })
         .collect()
+}
+
+/// An icon as it's to look (style.rs), from the picture the user chose for
+/// it if there is one (and it can be read).
+pub fn load_styled(icon: &Icon, size: u32, look: crate::style::Style, own: Option<&str>) -> Option<Vec<u8>> {
+    let from = |size| own.and_then(|p| picture(p, size)).or_else(|| load_icon(icon, size));
+    if look.plain() {
+        return from(size);
+    }
+    // What it's made of is worked out from a good size, so that an icon
+    // looks the same small and big.
+    let n = size.max(128);
+    Some(crate::style::apply(&from(n)?, n, size, look))
+}
+
+/// A picture file (a png, an ico...) as an icon: all of it, in the middle of
+/// a square.
+pub fn picture(path: &str, size: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let read = || -> windows::core::Result<Vec<u8>> {
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let file = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+            // An ico has one of each size: the smallest that's big enough.
+            let mut best: Option<(IWICBitmapFrameDecode, u32, u32)> = None;
+            for i in 0..file.GetFrameCount()?.min(24) {
+                let f = file.GetFrame(i)?;
+                let (mut w, mut h) = (0u32, 0u32);
+                f.GetSize(&mut w, &mut h)?;
+                let better = match &best {
+                    None => true,
+                    Some((_, bw, _)) => (w > *bw && *bw < size) || (w < *bw && w >= size),
+                };
+                if better && w > 0 && h > 0 {
+                    best = Some((f, w, h));
+                }
+            }
+            let Some((frame, w, h)) = best else { return Err(windows::Win32::Foundation::E_FAIL.into()) };
+            // Its alpha counts before it's made smaller, or edges go dark.
+            let rgb = wic.CreateFormatConverter()?;
+            rgb.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let k = size as f32 / w.max(h) as f32;
+            let (sw, sh) = (((w as f32 * k).round() as u32).clamp(1, size), ((h as f32 * k).round() as u32).clamp(1, size));
+            let small = wic.CreateBitmapScaler()?;
+            small.Initialize(&rgb, sw, sh, WICBitmapInterpolationModeFant)?;
+            let mut px = vec![0u8; (sw * sh * 4) as usize];
+            small.CopyPixels(std::ptr::null(), sw * 4, &mut px)?;
+            let mut out = vec![0u8; (size * size * 4) as usize];
+            let (ox, oy) = ((size - sw) / 2, (size - sh) / 2);
+            for (y, row) in px.chunks_exact((sw * 4) as usize).enumerate() {
+                let at = (((y as u32 + oy) * size + ox) * 4) as usize;
+                out[at..at + row.len()].copy_from_slice(row);
+            }
+            Ok(out)
+        }
+    };
+    read().map_err(|e| crate::info!("icon: couldn't read the chosen picture ({:#x})", e.code().0)).ok()
 }
 
 /// An icon's pixels, `size` px square, premultiplied BGRA.

@@ -34,11 +34,13 @@ const SHADE_CLASS: PCWSTR = w!("TIDE.Shade");
 const WM_SETTINGS_FRAME: u32 = WM_APP + 60;
 
 /// The sections, by place.
-const SECTIONS: [&str; 5] = ["General", "Dock", "Menu Bar", "Windows", "Search"];
+const SECTIONS: [&str; 7] = ["General", "Appearance", "Dock", "Menu Bar", "Windows", "Desktop", "Search"];
 pub const GENERAL: usize = 0;
-pub const DOCK: usize = 1;
-const MENU_BAR: usize = 2;
-const WINDOWS: usize = 3;
+const LOOKS: usize = 1;
+pub const DOCK: usize = 2;
+const MENU_BAR: usize = 3;
+const WINDOWS: usize = 4;
+pub const DESKTOP: usize = 5;
 
 // Sizes, points.
 const W: f32 = 700.0;
@@ -64,6 +66,15 @@ const RIGHT: f32 = W - 20.0;
 const ROW_H: f32 = 40.0;
 /// A row with a note under its title, or a slider.
 const TALL_H: f32 = 52.0;
+/// A row of cards to choose from: its height, a card's place in it and size,
+/// and from one card to the next.
+const CARDS_H: f32 = 93.0;
+const CARD_Y: f32 = 31.0;
+const CARD: (f32, f32) = (52.0, 36.0);
+const CARD_STEP: f32 = 61.3;
+/// A row of colours: how far apart, and how big.
+const DOT_STEP: f32 = 25.0;
+const DOT_R: f32 = 8.0;
 const GROUP_GAP: f32 = 14.0;
 const GROUP_R: f32 = 12.0;
 const PAD: f32 = 14.0;
@@ -81,6 +92,10 @@ enum Control {
     Slider(f32, &'static str, &'static str),
     /// Which of these.
     Choice(&'static [&'static str], usize),
+    /// The same, as pictures side by side.
+    Cards(&'static [&'static str], usize),
+    /// The same, as `prefs::COLORS`' dots.
+    Dots(usize),
     Button(&'static str),
 }
 
@@ -96,6 +111,9 @@ struct Line {
 
 impl Line {
     fn height(&self) -> f32 {
+        if matches!(self.control, Control::Cards(..)) {
+            return CARDS_H;
+        }
         if self.note.is_empty() && !matches!(self.control, Control::Slider(..)) { ROW_H } else { TALL_H }
     }
 }
@@ -110,6 +128,8 @@ struct Facts {
     /// Another app has the keys for these.
     overview_taken: bool,
     snap_taken: bool,
+    /// The user has a theme of their own.
+    yours: bool,
 }
 
 /// What a slider's setting runs between.
@@ -148,15 +168,29 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
     match section {
         GENERAL => vec![
             vec![line("login", "Open TIDE at login", Control::Switch(f.login)), line("taskbar", "Hide the Windows taskbar", Control::Switch(f.taskbar))],
-            vec![
-                line("look", "Appearance", choice("look", &prefs::LOOK)),
-                noted("glass", "Glass", if p.liquid() { "Bends and blurs what’s behind it, live." } else { "Lighter on the PC, and shows in screen recordings." }, choice("glass", &prefs::GLASS)),
-                when(p.liquid(), line("tint", "Tint", slider("tint", "Clear", "Tinted"))),
-            ],
             vec![line("motion", "Animations", choice("motion", &prefs::MOTION))],
             vec![
                 line("defaults", "Start again with TIDE’s own settings", Control::Button("Reset…")),
                 line("quit", "Quit TIDE and go back to Windows’ own look", Control::Button("Quit")),
+            ],
+        ],
+        LOOKS => vec![
+            vec![line("theme", "Theme", Control::Cards(&prefs::THEMES[..if f.yours { prefs::YOURS + 1 } else { prefs::YOURS }], p.theme_now()))],
+            vec![line("look", "Appearance", choice("look", &prefs::LOOK)), line("color", "Color", Control::Dots(p.color as usize)), line("icons", "Icon and widget style", Control::Cards(&prefs::ICONS, p.icons as usize))],
+            vec![
+                noted("glass", "Glass", if p.liquid() { "Bends and blurs what’s behind it, live." } else { "Lighter on the PC, and shows in screen recordings." }, choice("glass", &prefs::GLASS)),
+                when(p.liquid(), line("tint", "Tint", slider("tint", "Clear", "Tinted"))),
+            ],
+        ],
+        DESKTOP => vec![
+            vec![when(p.icons > 0, noted("deskicons", "Match the icons on the desktop", "Your app shortcuts take this style. Off puts yours back.", switch("deskicons")))],
+            vec![line("widgets", "Show widgets on the desktop", switch("widgets"))],
+            vec![
+                when(p.widgets, line("wclock", "Clock", switch("wclock"))),
+                when(p.widgets, line("wcalendar", "Calendar", switch("wcalendar"))),
+                when(p.widgets, line("wbattery", "Battery", switch("wbattery"))),
+                when(p.widgets, line("wmusic", "Now Playing", switch("wmusic"))),
+                when(p.widgets, line("wpc", "Processor, memory and disk", switch("wpc"))),
             ],
         ],
         DOCK => vec![
@@ -249,6 +283,16 @@ fn spot(x: f32, y: f32, rows: &[(f32, f32)]) -> Option<Spot> {
     (x >= LEFT && x < RIGHT).then(|| rows.iter().position(|(t, h)| y >= *t && y < t + h)).flatten().map(Spot::Line)
 }
 
+/// Where card `i` is in its row, points from the window's left.
+fn card_x(i: usize) -> f32 {
+    LEFT + PAD + i as f32 * CARD_STEP
+}
+
+/// Where colour `i`'s middle is.
+fn dot_x(i: usize) -> f32 {
+    RIGHT - PAD - DOT_R - 2.0 - (prefs::COLORS.len() - 1 - i) as f32 * DOT_STEP
+}
+
 /// A slider's track in its row, points.
 fn track() -> (f32, f32) {
     (RIGHT - PAD - SLIDER_W, RIGHT - PAD)
@@ -276,6 +320,8 @@ struct Window {
     choosing: Option<&'static str>,
     /// Switches on their way: how far on, 0 to 1.
     knobs: HashMap<&'static str, f32>,
+    /// A sample icon in every style, and what it was drawn for.
+    samples: RefCell<Option<(u32, [u8; 4], Vec<Vec<u8>>)>>,
     pump: Pump,
     last_frame: Instant,
 }
@@ -442,6 +488,12 @@ pub fn set(name: &str, value: f32, dragging: bool) {
         "login" if !staged() => login::set_tide(value == 1.0),
         "taskbar" => dockwin::set_taskbar(value == 1.0),
         "defaults" => change(Prefs::default(), false),
+        "theme" => {
+            if let Some(t) = prefs::theme(value as usize) {
+                change(prefs::get().dressed(t), dragging);
+                dockwin::try_out(false);
+            }
+        }
         _ => {
             let mut p = prefs::get();
             if !p.set(name, value) {
@@ -451,7 +503,7 @@ pub fn set(name: &str, value: f32, dragging: bool) {
             // Come out and show what it does.
             match name {
                 "peak" | "magnify" => dockwin::try_out(p.magnify),
-                "size" | "autohide" | "dots" | "intoicon" | "tint" | "glass" => dockwin::try_out(false),
+                "size" | "autohide" | "dots" | "intoicon" | "tint" | "glass" | "icons" | "color" | "look" => dockwin::try_out(false),
                 _ => {}
             }
         }
@@ -515,6 +567,7 @@ fn make(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Result<Win
             dragging: None,
             choosing: None,
             knobs: HashMap::new(),
+            samples: RefCell::new(None),
             pump: Pump::start(hwnd, WM_SETTINGS_FRAME),
             last_frame: Instant::now(),
         };
@@ -547,10 +600,10 @@ impl Window {
         self.prefs = prefs::get();
         // The stage shows no facts about this PC.
         self.facts = match self.stage {
-            Some(_) => Facts { login: false, taskbar: true, shortcut: Some(self.prefs.shortcut), ..Facts::default() },
+            Some(_) => Facts { login: false, taskbar: true, shortcut: Some(self.prefs.shortcut), yours: prefs::theme(prefs::YOURS).is_some(), ..Facts::default() },
             None => {
                 let (overview_taken, snap_taken) = crate::keys_taken();
-                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken }
+                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken, yours: prefs::theme(prefs::YOURS).is_some() }
             }
         };
     }
@@ -714,6 +767,8 @@ impl Window {
                 let (ix, iy) = (INSET + 16.0, y + (SECTION_H - 20.0) / 2.0);
                 let tile = ink(match i {
                     GENERAL => rgba(0.56, 0.56, 0.58, 1.0),
+                    LOOKS => rgba(0.10, 0.10, 0.11, 1.0),
+                    DESKTOP => rgba(0.16, 0.66, 0.74, 1.0),
                     DOCK => rgba(0.10, 0.10, 0.11, 1.0),
                     MENU_BAR => rgba(0.20, 0.47, 0.96, 1.0),
                     WINDOWS => rgba(0.36, 0.34, 0.90, 1.0),
@@ -726,6 +781,18 @@ impl Window {
                 match i {
                     GENERAL => {
                         crate::kit::gear(dc, &white, (ix + 10.0) * s, (iy + 10.0) * s, 7.2 * s);
+                    }
+                    LOOKS => {
+                        let ring = D2D1_ELLIPSE { point: at(ix + 10.0, iy + 10.0), radiusX: 5.4 * s, radiusY: 5.4 * s };
+                        dc.PushAxisAlignedClip(&rect(ix + 10.0, iy, 10.0, 20.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        dc.FillEllipse(&ring, &white);
+                        dc.PopAxisAlignedClip();
+                        dc.DrawEllipse(&ring, &white, 1.3 * s, None);
+                    }
+                    DESKTOP => {
+                        dc.DrawRoundedRectangle(&round(rect(ix + 3.2, iy + 4.2, 13.6, 9.6), 2.0), &white, 1.2 * s, None);
+                        dc.FillRoundedRectangle(&round(rect(ix + 5.2, iy + 6.2, 3.8, 3.8), 1.0), &white);
+                        dc.FillRoundedRectangle(&round(rect(ix + 7.0, iy + 15.4, 6.0, 1.4), 0.7), &white);
                     }
                     DOCK => {
                         dc.FillRoundedRectangle(&round(rect(ix + 3.0, iy + 12.0, 14.0, 5.0), 1.8), &white);
@@ -767,7 +834,9 @@ impl Window {
                         dc.FillRectangle(&D2D_RECT_F { left: (LEFT + PAD) * s, top: ly, right: (RIGHT - PAD) * s, bottom: ly + 1.0 }, &hair);
                     }
                     let (title, b) = if l.on { (&fg, 1.0) } else { (&faint, 0.45) };
-                    if l.note.is_empty() {
+                    if matches!(l.control, Control::Cards(..)) {
+                        text(l.title, &plain, LEFT + PAD, y + 6.0, 300.0, 20.0, title)?;
+                    } else if l.note.is_empty() {
                         text(l.title, &plain, LEFT + PAD, y, 300.0, h, title)?;
                     } else {
                         text(l.title, &plain, LEFT + PAD, y + 6.0, 300.0, 22.0, title)?;
@@ -821,6 +890,46 @@ impl Window {
                                 dc.DrawLine(at(cx, tip), at(cx + 3.0, foot), title, 1.3 * s, None);
                             }
                         }
+                        Control::Cards(names, chosen) => {
+                            for (i, t) in names.iter().enumerate() {
+                                let (x, y) = (card_x(i), y + CARD_Y);
+                                if l.name == "theme" {
+                                    if let Some(theme) = prefs::theme(i) {
+                                        self.theme_card(dc, x, y, &theme)?;
+                                    }
+                                } else {
+                                    self.sample(dc, i, x + (CARD.0 - CARD.1) / 2.0, y)?;
+                                }
+                                if i == chosen {
+                                    let r = if l.name == "theme" { rect(x - 2.5, y - 2.5, CARD.0 + 5.0, CARD.1 + 5.0) } else { rect(x + (CARD.0 - CARD.1) / 2.0 - 3.5, y - 3.5, CARD.1 + 7.0, CARD.1 + 7.0) };
+                                    dc.DrawRoundedRectangle(&round(r, if l.name == "theme" { 9.0 } else { 12.0 }), &accent, 2.0 * s, None);
+                                }
+                                let w = wide(t, &small)?;
+                                text(t, &small, x + (CARD.0 - w) / 2.0, y + CARD.1 + 4.0, 80.0, 16.0, if i == chosen { &fg } else { &faint })?;
+                            }
+                        }
+                        Control::Dots(chosen) => {
+                            for (i, c) in prefs::COLOR_VALUES.iter().enumerate() {
+                                let (x, c) = (dot_x(i), c.map(|v| v as f32 / 255.0));
+                                let disc = D2D1_ELLIPSE { point: at(x, mid), radiusX: DOT_R * s, radiusY: DOT_R * s };
+                                if i == 0 {
+                                    // Whatever Windows has: every colour.
+                                    for (k, c) in [6usize, 5, 4, 3, 2, 1, 7].iter().map(|n| prefs::COLOR_VALUES[*n].map(|v| v as f32 / 255.0)).enumerate() {
+                                        let a = |t: f32| (k as f32 + t) / 7.0 * std::f32::consts::TAU;
+                                        let mut around = vec![at(x, mid)];
+                                        around.extend((0..=8).map(|j| at(x + DOT_R * a(j as f32 / 8.0).sin(), mid - DOT_R * a(j as f32 / 8.0).cos())));
+                                        crate::kit::polygon(dc, &around, &ink(rgba(c[0], c[1], c[2], 1.0))?)?;
+                                    }
+                                } else {
+                                    dc.FillEllipse(&disc, &ink(rgba(c[0], c[1], c[2], 1.0))?);
+                                }
+                                dc.DrawEllipse(&disc, &hair, 1.0, None);
+                                if i == chosen {
+                                    dc.FillEllipse(&D2D1_ELLIPSE { point: at(x, mid), radiusX: 3.0 * s, radiusY: 3.0 * s }, &white);
+                                    dc.DrawEllipse(&D2D1_ELLIPSE { point: at(x, mid), radiusX: (DOT_R + 2.6) * s, radiusY: (DOT_R + 2.6) * s }, &accent, 1.6 * s, None);
+                                }
+                            }
+                        }
                         Control::Button(t) => {
                             let w = wide(t, &plain)?;
                             dc.FillRoundedRectangle(&round(rect(end - w - 24.0, mid - 12.0, w + 24.0, 24.0), 12.0), &well);
@@ -833,6 +942,113 @@ impl Window {
             }
             Ok(())
         }
+    }
+
+    /// A small picture of a theme: its wallpaper, menu bar and Dock.
+    fn theme_card(&self, dc: &ID2D1DeviceContext, x: f32, y: f32, t: &prefs::Theme) -> Result<()> {
+        let s = self.scale;
+        let dark = match t.look {
+            1 => false,
+            2 => true,
+            _ => self.palette.dark,
+        };
+        let of = |c: [u8; 3], a: f32| rgba(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, a);
+        let colour = if t.color == 0 { D2D1_COLOR_F { a: 1.0, ..self.palette.highlight() } } else { of(prefs::COLOR_VALUES[t.color as usize], 1.0) };
+        unsafe {
+            let ink = |c: D2D1_COLOR_F| dc.CreateSolidColorBrush(&c, None);
+            let rect = |a: f32, b: f32, w: f32, h: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: (x + a) * s, top: (y + b) * s, right: (x + a + w) * s, bottom: (y + b + h) * s }, radiusX: 0.0, radiusY: 0.0 };
+            let round = |a: f32, b: f32, w: f32, h: f32, r: f32| D2D1_ROUNDED_RECT { radiusX: r * s, radiusY: r * s, ..rect(a, b, w, h) };
+            // The wallpaper takes a little of the theme's colour.
+            let base = if dark { [rgba(0.10, 0.13, 0.30, 1.0), rgba(0.03, 0.04, 0.10, 1.0)] } else { [rgba(0.62, 0.80, 0.98, 1.0), rgba(0.33, 0.56, 0.92, 1.0)] };
+            let some = if t.color == 0 { 0.0 } else { 0.42 };
+            let mixed = base.map(|b| rgba(b.r + (colour.r - b.r) * some, b.g + (colour.g - b.g) * some, b.b + (colour.b - b.b) * some, 1.0));
+            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: mixed[0] }, D2D1_GRADIENT_STOP { position: 1.0, color: mixed[1] }];
+            let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: x * s, y: y * s }, endPoint: D2D_POINT_2F { x: x * s, y: (y + CARD.1) * s } };
+            let sky = dc.CreateLinearGradientBrush(&ends, None, &stops)?;
+            dc.FillRoundedRectangle(&round(0.0, 0.0, CARD.0, CARD.1, 6.5), &sky);
+            // A window in front, light or dark.
+            dc.FillRoundedRectangle(&round(12.0, 7.0, 28.0, 14.0, 2.4), &ink(if dark { rgba(0.17, 0.17, 0.19, 1.0) } else { rgba(1.0, 1.0, 1.0, 1.0) })?);
+            dc.FillRoundedRectangle(&round(15.0, 10.5, 12.0, 2.6, 1.3), &ink(colour)?);
+            dc.FillRoundedRectangle(&round(15.0, 15.0, 20.0, 2.0, 1.0), &ink(if dark { rgba(1.0, 1.0, 1.0, 0.25) } else { rgba(0.0, 0.0, 0.0, 0.16) })?);
+            // The Dock.
+            dc.FillRoundedRectangle(&round(9.0, 24.5, 34.0, 9.0, 3.2), &ink(if dark { rgba(0.0, 0.0, 0.0, 0.42) } else { rgba(1.0, 1.0, 1.0, 0.55) })?);
+            for (k, own) in [1usize, 7, 5, 4].iter().enumerate() {
+                let own = of(prefs::COLOR_VALUES[*own], 1.0);
+                let (a, b) = (11.4 + k as f32 * 7.7, 26.1);
+                let tile = |c: D2D1_COLOR_F| ink(c).map(|i| dc.FillRoundedRectangle(&round(a, b, 5.8, 5.8, 1.7), &i));
+                let sign = |c: D2D1_COLOR_F| ink(c).map(|i| dc.FillRoundedRectangle(&round(a + 1.5, b + 1.5, 2.8, 2.8, 1.4), &i));
+                let (night, white) = (rgba(0.09, 0.09, 0.10, 1.0), rgba(1.0, 1.0, 1.0, 1.0));
+                match t.icons {
+                    // Every shape there is.
+                    0 if k % 2 == 0 => dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: (x + a + 2.9) * s, y: (y + b + 2.9) * s }, radiusX: 2.9 * s, radiusY: 2.9 * s }, &ink(own)?),
+                    0 => dc.FillRectangle(&rect(a + 0.4, b + 1.0, 5.0, 4.2).rect, &ink(own)?),
+                    1 => {
+                        tile(own)?;
+                        sign(white)?;
+                    }
+                    2 => {
+                        tile(night)?;
+                        sign(own)?;
+                    }
+                    3 => {
+                        tile(rgba(1.0, 1.0, 1.0, 0.38))?;
+                        sign(white)?;
+                    }
+                    _ if dark => {
+                        tile(night)?;
+                        sign(colour)?;
+                    }
+                    _ => {
+                        tile(colour)?;
+                        sign(white)?;
+                    }
+                }
+            }
+            dc.DrawRoundedRectangle(&round(0.0, 0.0, CARD.0, CARD.1, 6.5), &ink(if self.palette.dark { rgba(1.0, 1.0, 1.0, 0.14) } else { rgba(0.0, 0.0, 0.0, 0.12) })?, 1.0, None);
+        }
+        Ok(())
+    }
+
+    /// A folder as each style of icon shows it.
+    fn sample(&self, dc: &ID2D1DeviceContext, style: usize, x: f32, y: f32) -> Result<()> {
+        const N: u32 = 144;
+        let size = (CARD.1 * self.scale).round() as u32;
+        let c = self.palette.highlight();
+        let tint = [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        let key = [tint[0], tint[1], tint[2], self.palette.dark as u8];
+        let mut kept = self.samples.borrow_mut();
+        if kept.as_ref().map_or(true, |k| k.0 != size || k.1 != key) {
+            let folder = self.kit.pixels(N, N, |dc| unsafe {
+                let ink = |r, g, b| dc.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None);
+                let round = |l, t, r, b, c| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b }, radiusX: c, radiusY: c };
+                dc.FillRoundedRectangle(&round(6.0, 20.0, 80.0, 84.0, 12.0), &ink(0.88, 0.58, 0.06)?);
+                dc.FillRoundedRectangle(&round(6.0, 36.0, 138.0, 100.0, 12.0), &ink(0.88, 0.58, 0.06)?);
+                dc.FillRoundedRectangle(&round(6.0, 50.0, 138.0, 124.0, 12.0), &ink(1.0, 0.80, 0.26)?);
+                Ok(())
+            })?;
+            let made = (0..prefs::ICONS.len()).map(|i| {
+                let look = crate::style::Style::new(i as u8, self.palette.dark, tint);
+                if look.plain() { crate::style::smaller(&folder, N, size) } else { crate::style::apply(&folder, N, size, look) }
+            });
+            *kept = Some((size, key, made.collect()));
+        }
+        let Some(px) = kept.as_ref().and_then(|k| k.2.get(style)) else { return Ok(()) };
+        unsafe {
+            let bmp = dc.CreateBitmap2(D2D_SIZE_U { width: size, height: size }, Some(px.as_ptr() as *const _), size * 4, &D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() })?;
+            let (l, t) = ((x * self.scale).round(), (y * self.scale).round());
+            if style == crate::style::CLEAR as usize + 1 {
+                // Something behind the glass, or white would be on white.
+                let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.42, 0.66, 0.96, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.53, 0.40, 0.86, 1.0) }];
+                let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: l, y: t }, endPoint: D2D_POINT_2F { x: l, y: t + size as f32 } };
+                let r = size as f32 * 0.235;
+                let tile = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: l + 0.5, top: t + 0.5, right: l + size as f32 - 0.5, bottom: t + size as f32 - 0.5 }, radiusX: r, radiusY: r };
+                dc.FillRoundedRectangle(&tile, &dc.CreateLinearGradientBrush(&ends, None, &stops)?);
+            }
+            dc.DrawBitmap2(&bmp, Some(&D2D_RECT_F { left: l, top: t, right: l + size as f32, bottom: t + size as f32 }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+        Ok(())
     }
 
     /// The button went down at (x, y) px.
@@ -865,6 +1081,14 @@ impl Window {
                         self.choosing = Some(l.name);
                         let rows = names.iter().enumerate().map(|(k, n)| Row::check(*n, 1 + k as u32, k == at)).collect();
                         Some(Act::Choose(rows, self.over(i, names[at], at), self.scale))
+                    }
+                    Control::Cards(names, _) => {
+                        let k = (0..names.len()).find(|k| (card_x(*k) - 4.0..card_x(*k) + CARD.0 + 4.0).contains(&(x / self.scale)))?;
+                        Some(Act::Set(l.name, k as f32, false))
+                    }
+                    Control::Dots(_) => {
+                        let k = (0..prefs::COLORS.len()).find(|k| (dot_x(*k) - x / self.scale).abs() <= DOT_STEP / 2.0)?;
+                        Some(Act::Set(l.name, k as f32, false))
                     }
                     Control::Button(_) if l.name == "quit" => Some(Act::Quit),
                     Control::Button(_) => {
@@ -1088,10 +1312,10 @@ mod tests {
         for name in prefs::NAMES {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        for name in ["login", "taskbar", "defaults", "quit"] {
+        for name in ["login", "taskbar", "defaults", "quit", "theme"] {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        assert_eq!(lines.len(), prefs::NAMES.len() + 4);
+        assert_eq!(lines.len(), prefs::NAMES.len() + 5);
     }
 
     #[test]
@@ -1123,6 +1347,19 @@ mod tests {
                         assert_eq!(now.control, Control::Choice(names, i));
                     }
                 }
+                Control::Cards(names, _) if l.name == "icons" => {
+                    for i in 0..names.len() {
+                        assert!(p.set("icons", i as f32));
+                        assert!(all(&p).iter().any(|n| n.control == Control::Cards(names, i)));
+                    }
+                    assert!(card_x(names.len() - 1) + CARD.0 <= RIGHT - PAD);
+                }
+                Control::Dots(_) => {
+                    for i in 0..prefs::COLORS.len() {
+                        assert!(p.set("color", i as f32));
+                        assert!(all(&p).iter().any(|n| n.control == Control::Dots(i)));
+                    }
+                }
                 Control::Slider(at, ..) => {
                     assert!((0.0..=1.0).contains(&at), "{} {at}", l.name);
                     assert_eq!((slid(l.name, 0.0), slid(l.name, 1.0)), range(l.name), "{}", l.name);
@@ -1145,7 +1382,7 @@ mod tests {
         for dark in [false, true] {
             let mut w = make(&kit, Palette::new(dark, accent), None).unwrap();
             w.scale = 2.0;
-            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }), overview_taken: dark, snap_taken: false };
+            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }), overview_taken: dark, snap_taken: false, yours: dark };
             w.prefs = if dark { Prefs { magnify: false, glass: 1, ..Prefs::default() } } else { Prefs::default() };
             w.over_lights = dark;
             for i in 0..SECTIONS.len() {
@@ -1171,6 +1408,8 @@ mod tests {
                     Control::Switch(_) => ("switch", 0),
                     Control::Slider(..) => ("slider", 0),
                     Control::Choice(names, _) => ("choice", names.len()),
+                    Control::Cards(names, _) => ("cards", names.len()),
+                    Control::Dots(_) => ("dots", prefs::COLORS.len()),
                     Control::Button(_) => ("button", 0),
                 };
                 println!("ROW {section} {} {kind} {n} {y} {h}", l.name);
@@ -1184,6 +1423,8 @@ mod tests {
         assert_eq!(spot(LIGHTS[0], LIGHT_Y, &rows), Some(Spot::Light(0)));
         assert_eq!(spot(60.0, SECTION_Y + SECTION_H * 1.5, &rows), Some(Spot::Section(1)));
         assert_eq!(spot(60.0, SECTION_Y + SECTION_H * 9.0, &rows), None);
+        // The last theme's card is inside the row, and so is the first dot.
+        assert!(card_x(prefs::YOURS) + CARD.0 <= RIGHT - PAD + 0.5 && dot_x(0) > LEFT + 120.0);
         for (i, (y, h)) in rows.iter().enumerate() {
             assert_eq!(spot(RIGHT - 30.0, y + h / 2.0, &rows), Some(Spot::Line(i)));
         }

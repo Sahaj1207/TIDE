@@ -68,6 +68,7 @@ mod signs;
 mod snap;
 mod spring;
 mod stage;
+mod style;
 mod system;
 mod taskbar;
 mod tasks;
@@ -316,8 +317,39 @@ fn quit() {
     }
 }
 
+/// The colour the user chose, or Windows' accent.
+fn accent() -> windows::UI::Color {
+    match prefs::get().color as usize {
+        0 => ui_settings().0,
+        n => {
+            let [r, g, b] = prefs::COLOR_VALUES[n];
+            windows::UI::Color { A: 255, R: r, G: g, B: b }
+        }
+    }
+}
+
+/// App icons look as the settings say from now on.
+fn restyle(palette: &bar::Palette) {
+    let a = accent();
+    if style::use_style(style::Style::new(prefs::get().icons, palette.dark, [a.R, a.G, a.B])) {
+        restyle_all();
+    }
+}
+
+/// Draw every app's icon again.
+fn restyle_all() {
+    dockwin::restyle();
+    with_app(|app| {
+        app.asked.clear();
+        app.bar.restyle();
+        if app.state == State::Shown {
+            app.redraw();
+        }
+    });
+}
+
 fn palette(stage_light: Option<bool>) -> bar::Palette {
-    let (accent, _) = ui_settings();
+    let accent = accent();
     let dark = match prefs::get().look {
         1 => false,
         2 => true,
@@ -344,6 +376,7 @@ fn repaint() {
     settings::set_palette(now);
     control::set_palette(now);
     overview::set_palette(now);
+    restyle(&now);
 }
 
 /// Use Mac glass where it's allowed and wanted, else Windows' own blur.
@@ -363,7 +396,7 @@ fn choose_glass() {
 
 /// The settings changed (see `settings::change`).
 fn changed(was: prefs::Prefs, p: prefs::Prefs) {
-    if was.look != p.look {
+    if was.look != p.look || was.color != p.color || was.icons != p.icons {
         repaint();
     }
     if was.glass != p.glass {
@@ -2438,7 +2471,7 @@ fn send_to_running(args: &[String]) -> bool {
                 v => v.parse::<f32>().ok(),
             };
             let dock = window_of(hwnd, dockwin::CLASS);
-            if let (Some(i), Some(v), true) = (prefs::NAMES.iter().position(|s| *s == name), number, dock.0 != 0) {
+            if let (Some(i), Some(v), true) = (prefs::NAMES.iter().chain(&["theme"]).position(|s| *s == name), number, dock.0 != 0) {
                 PostMessageW(dock, dockwin::WM_DOCK_SET, WPARAM(i), LPARAM((v * 100.0).round() as isize));
             }
         } else if let Some(name) = arg("--key") {
@@ -2529,7 +2562,9 @@ fn main() -> windows::core::Result<()> {
         let device = lens::create_device()?;
         info!("memory with direct3d {:.1} MB", memory_mb());
         let kit = kit::Kit::new(&device)?;
-        let mut bar = bar::Bar::new(hwnd, palette(stage_mode.then_some(light)), &kit)?;
+        let colours = palette(stage_mode.then_some(light));
+        restyle(&colours);
+        let mut bar = bar::Bar::new(hwnd, colours, &kit)?;
         info!("memory with bar {:.1} MB", memory_mb());
         let mut lens_renderer = None;
         let mut stage: Option<stage::Stage> = None;

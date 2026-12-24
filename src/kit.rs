@@ -352,6 +352,21 @@ pub fn gear(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, x: f32, y: f32,
     }
 }
 
+/// A shape with straight sides, px.
+pub fn polygon(dc: &ID2D1DeviceContext, points: &[D2D_POINT_2F], ink: &ID2D1SolidColorBrush) -> Result<()> {
+    let Some((first, rest)) = points.split_first() else { return Ok(()) };
+    unsafe {
+        let shape = dc.GetFactory()?.CreatePathGeometry()?;
+        let pen = shape.Open()?;
+        pen.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
+        pen.AddLines(rest);
+        pen.EndFigure(D2D1_FIGURE_END_CLOSED);
+        pen.Close()?;
+        dc.FillGeometry(&shape, ink, None);
+    }
+    Ok(())
+}
+
 /// Turned by part `t` of a whole turn around (x, y).
 fn turned(t: f32, x: f32, y: f32) -> Matrix3x2 {
     let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();

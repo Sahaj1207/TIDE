@@ -26,7 +26,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -54,6 +55,8 @@ pub const WM_DOCK_TASKBAR: u32 = WM_APP + 35;
 pub const WM_DOCK_SET: u32 = WM_APP + 36;
 /// What's open was looked at: lparam = Box<tasks::Seen>.
 const WM_DOCK_SEEN: u32 = WM_APP + 37;
+/// An app has another picture: draw the icons again.
+const WM_DOCK_RESTYLE: u32 = WM_APP + 39;
 const REFRESH_TIMER: usize = 1;
 /// While Windows' taskbar is hidden: check it stays hidden.
 const TASKBAR_TIMER: usize = 2;
@@ -86,6 +89,8 @@ mod cmd {
     pub const REVEAL: u32 = 8;
     pub const EMPTY: u32 = 9;
     pub const CLOSE: u32 = 10;
+    pub const ICON: u32 = 11;
+    pub const ICON_BACK: u32 = 12;
     pub const HIDING: u32 = 20;
     pub const MAGNIFY: u32 = 21;
     pub const SETTINGS: u32 = 22;
@@ -1018,7 +1023,10 @@ impl DockApp {
     fn ask_icons(&mut self) {
         for (icon, size) in self.dock.icons_needed() {
             if icon == Icon::Own {
-                if let Ok(bgra) = self.kit.pixels(size, size, |dc| crate::kit::settings_icon(dc, size as f32)) {
+                let look = crate::style::now();
+                let n = if look.plain() { size } else { size.max(128) };
+                if let Ok(bgra) = self.kit.pixels(n, n, |dc| crate::kit::settings_icon(dc, n as f32)) {
+                    let bgra = if look.plain() { bgra } else { crate::style::apply(&bgra, n, size, look) };
                     self.dock.add_icon(index::Pixels { icon, size, bgra });
                 }
             } else if self.asked.insert((icon.clone(), size)) {
@@ -1347,6 +1355,13 @@ impl DockApp {
         if e.pin.file().is_some() {
             options.push(Row::item("Show in File Explorer", cmd::REVEAL));
         }
+        if let Some(icon) = e.pin.icon().filter(|i| crate::style::app_key(i).is_some()) {
+            options.push(Row::Line);
+            options.push(Row::item("Change Icon\u{2026}", cmd::ICON));
+            if crate::style::own_picture(&icon).is_some() {
+                options.push(Row::item("Use Its Own Icon", cmd::ICON_BACK));
+            }
+        }
         if e.wins.is_empty() {
             return Some(vec![Row::sub("Options", options), Row::Line, Row::item("Open", cmd::OPEN)]);
         }
@@ -1444,6 +1459,13 @@ impl DockApp {
             cmd::LOGIN => {
                 if let Some(t) = pin.open_target() {
                     login::set(&pin.name, &t, !login::is_on(&pin.name));
+                }
+            }
+            cmd::ICON => return pin.icon().map(|i| After::Icon(i, pin.name.clone())),
+            cmd::ICON_BACK => {
+                if let Some(icon) = pin.icon() {
+                    let _ = crate::style::set_own(&icon, None);
+                    return Some(After::Restyle);
                 }
             }
             cmd::REVEAL => {
@@ -1616,6 +1638,9 @@ enum After {
     Settings,
     EmptyBin,
     QuitTide,
+    /// Choose a picture for this app, and its name.
+    Icon(index::Icon, String),
+    Restyle,
 }
 
 unsafe extern "system" fn badges_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1648,7 +1673,53 @@ fn on_pick(p: Pick) {
         Some(After::Overview(w)) => crate::overview::open(Some(w)),
         Some(After::EmptyBin) => empty_bin(),
         Some(After::QuitTide) => crate::quit(),
+        Some(After::Icon(icon, name)) => change_icon(icon, name),
+        Some(After::Restyle) => crate::restyle_all(),
         None => {}
+    }
+}
+
+/// Let the user choose a picture for an app. The dialog has a thread of its
+/// own, so the Dock goes on working.
+fn change_icon(icon: index::Icon, name: String) {
+    let dock = with_dock(|d| d.hwnd.0).unwrap_or(0);
+    std::thread::spawn(move || {
+        // On the stage a stand-in picture is chosen at once.
+        let chosen = if crate::on_stage() { std::env::var("TIDE_STAGE_PICTURE").ok() } else { ask_picture(&name) };
+        let Some(path) = chosen else { return };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // Only what can be shown is kept.
+        let done = match index::picture(&path, 64) {
+            Some(_) => crate::style::set_own(&icon, Some(std::path::Path::new(&path))).is_ok(),
+            None => false,
+        };
+        info!("an app's icon was changed: {done}");
+        unsafe { PostMessageW(HWND(dock), WM_DOCK_RESTYLE, WPARAM(0), LPARAM(0)) };
+        if !done && !crate::on_stage() {
+            let (text, title) = (HSTRING::from("TIDE can\u{2019}t read that picture. Try a PNG, JPEG or ICO file."), HSTRING::from("Change Icon"));
+            unsafe { MessageBoxW(HWND(0), &text, &title, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
+        }
+    });
+}
+
+/// Windows' own "open" dialog, for one picture.
+fn ask_picture(name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        ask.SetTitle(&HSTRING::from(format!("Choose an icon for {name}"))).ok()?;
+        ask.SetOkButtonLabel(w!("Use")).ok()?;
+        ask.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Pictures and icons"), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff") }]).ok()?;
+        ask.SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        ask.Show(HWND(0)).ok()?;
+        let path = ask.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _));
+        text
     }
 }
 
@@ -1678,6 +1749,16 @@ pub fn set_taskbar(hide: bool) {
 /// The settings changed (see `settings::change`).
 pub fn changed(p: Prefs, dragging: bool) {
     with_dock(|d| d.set_prefs(p, dragging));
+}
+
+/// Icons look another way from now on.
+pub fn restyle() {
+    with_dock(|d| {
+        d.asked.clear();
+        d.dock.restyle();
+        d.ask_icons();
+        d.start_motion();
+    });
 }
 
 /// Bring the Dock out for a moment to see a change to it.
@@ -1825,6 +1906,10 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             });
             LRESULT(0)
         }
+        WM_DOCK_RESTYLE => {
+            crate::restyle_all();
+            LRESULT(0)
+        }
         WM_DOCK_TEST => {
             let n = lparam.0 as f32 / 100.0;
             match wparam.0 {
@@ -1885,7 +1970,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_DOCK_SET => {
-            if let Some(name) = prefs::NAMES.get(wparam.0) {
+            // After them all, a theme.
+            if let Some(name) = prefs::NAMES.iter().chain(&["theme"]).nth(wparam.0) {
                 crate::settings::set(name, lparam.0 as f32 / 100.0, false);
             }
             LRESULT(0)
