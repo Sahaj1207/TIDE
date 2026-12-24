@@ -252,6 +252,15 @@ fn toggle_search() {
     }
 }
 
+/// End the process here and now, with nothing taken apart first.
+fn end() -> ! {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::abort()
+}
+
 /// Quit TIDE.
 fn quit() {
     if let Some(hwnd) = with_app(|app| app.hwnd) {
@@ -1754,6 +1763,10 @@ fn main() -> windows::core::Result<()> {
     let bench: Option<u32> = args.iter().position(|a| a == "--bench").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
 
     info!("memory at start {:.1} MB", memory_mb());
+    // Ready by the time the first window wants glass.
+    lens::warm();
+    let with_dock = bench.is_none() && !args.iter().any(|a| a == "--no-dock");
+    let mut going = (with_dock && !stage_mode).then(taskbar::begin);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)?;
@@ -1853,7 +1866,7 @@ fn main() -> windows::core::Result<()> {
             pressed_row: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
-        if bench.is_none() && !args.iter().any(|a| a == "--no-dock") {
+        if with_dock {
             let t = Instant::now();
             let started = kit::Kit::new(&dock_device).and_then(|kit| {
                 menu::start(&kit, dock_palette, dock_stage.clone())?;
@@ -1862,8 +1875,17 @@ fn main() -> windows::core::Result<()> {
                 Ok(())
             });
             match started {
-                Ok(()) => info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb()),
-                Err(e) => elog!("dock failed to start: {}", e.message()),
+                Ok(()) => {
+                    if let Some(g) = going.as_mut() {
+                        g.keep();
+                    }
+                    info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb());
+                }
+                Err(e) => {
+                    elog!("dock failed to start: {}", e.message());
+                    // Back comes the taskbar.
+                    drop(going.take());
+                }
             }
         }
         // `--query TEXT`: start with a search typed (for timing opens with results).
@@ -1897,6 +1919,9 @@ fn main() -> windows::core::Result<()> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        Ok(())
+        // The taskbar and the screen's room are back by now (WM_DESTROY). End
+        // at once: the usual clean-up lets go of the drawing objects after
+        // their message queue is gone, which Windows counts as a crash.
+        end()
     }
 }

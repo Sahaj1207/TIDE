@@ -99,7 +99,7 @@ pub fn wanted() -> bool {
 
 /// At start: put back what a TIDE that was stopped without quitting left
 /// hidden, then hide it again if that's what the user wants.
-pub fn start() {
+fn start() {
     let s = read();
     if s.before.is_some() && !s.wanted {
         restore();
@@ -122,6 +122,45 @@ pub fn hide() {
     set_auto_hide_state(state);
     keep_hidden();
     info!("taskbar: hidden");
+}
+
+/// Putting it away at start, on another thread: Explorer takes a third of a
+/// second over it.
+static GOING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Put the taskbar away if it's wanted so, while TIDE gets ready. Unless
+/// `Going::keep` is called, it comes back when this is dropped: with no Dock
+/// there must be a taskbar.
+pub fn begin() -> Going {
+    *GOING.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::spawn(start));
+    Going { keep: false }
+}
+
+pub struct Going {
+    keep: bool,
+}
+
+impl Going {
+    /// The Dock is up.
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        settle();
+        if !self.keep && wanted() {
+            restore();
+        }
+    }
+}
+
+/// Wait for `begin` to finish.
+pub fn settle() {
+    if let Some(t) = GOING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = t.join();
+    }
 }
 
 /// Wait (at most 0.4 s) for Windows to give back the room the taskbar

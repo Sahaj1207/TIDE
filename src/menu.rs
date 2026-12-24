@@ -12,7 +12,7 @@
 use crate::bar::Palette;
 use crate::dockwin::StageView;
 use crate::kit::{paint, rgba, timespan, Kit};
-use crate::{elog, lens};
+use crate::{elog, info, lens};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::{w, ComInterface, Result, HSTRING, PCWSTR};
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -42,9 +42,6 @@ const BLINK_TIMER: usize = 3;
 const BLINK_MS: u32 = 45;
 const HIDE_TIMER: usize = 4;
 const FADE_MS: u32 = 140;
-/// The capture stops this long after the last menu.
-const COOL_TIMER: usize = 5;
-const COOL_MS: u32 = 60_000;
 
 const PAD: f32 = 5.0;
 const ROW_H: f32 = 24.0;
@@ -173,6 +170,7 @@ struct Menu {
     who: fn(Pick),
     open: bool,
     shown: bool,
+    asked: std::time::Instant,
     scale: f32,
     window: RECT,
     previous: HWND,
@@ -273,6 +271,7 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
             who: |_| {},
             open: false,
             shown: false,
+            asked: std::time::Instant::now(),
             scale: 1.0,
             window: RECT::default(),
             previous: HWND(0),
@@ -289,7 +288,16 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
 
 /// Mac glass may be used.
 pub fn glass_allowed() {
-    with(|m| m.glass_ok = m.stage.is_none() && lens::exclude_from_capture(&[m.hwnd], true));
+    with(|m| {
+        m.glass_ok = m.stage.is_none() && lens::exclude_from_capture(&[m.hwnd], true);
+        if m.glass_ok && m.lens.is_none() {
+            // Ahead of the first menu, so that one's as quick as the rest.
+            m.lens = lens::Lens::new(&m.kit.compositor, m.hwnd, WM_MENU_LENS, Some(m.kit.device.clone())).ok();
+            if let Some(l) = &m.lens {
+                l.prepare(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) });
+            }
+        }
+    });
 }
 
 pub fn set_palette(palette: Palette) {
@@ -356,7 +364,6 @@ impl Menu {
     fn prepare(&mut self, rows: Vec<Row>, anchor: Anchor, scale: f32, who: fn(Pick)) -> Result<(HWND, RECT, bool)> {
         unsafe {
             let _ = KillTimer(self.hwnd, HIDE_TIMER);
-            let _ = KillTimer(self.hwnd, COOL_TIMER);
         }
         self.scale = scale;
         self.who = who;
@@ -409,6 +416,7 @@ impl Menu {
         self.shadow.SetMask(&self.kit.rounded_mask(RADIUS * s)?)?;
         self.open = true;
         self.shown = false;
+        self.asked = std::time::Instant::now();
         self.whole.StopAnimation(&HSTRING::from("Opacity"))?;
         self.whole.SetOpacity(0.0)?;
         self.draw_all()?;
@@ -434,15 +442,19 @@ impl Menu {
         let window = self.window;
         let (p, middle) = (POINT { x: window.left + (window.right - window.left) / 2, y: window.top + (window.bottom - window.top) / 2 }, MONITOR_DEFAULTTONEAREST);
         let monitor = unsafe { MonitorFromPoint(p, middle) };
-        let started = self.glass_ok && self.lens.as_mut().is_some_and(|l| l.start(monitor));
+        // A new capture always starts with the screen as it is; one that
+        // was running would say nothing until something changed.
+        let started = self.glass_ok
+            && self.lens.as_mut().is_some_and(|l| {
+                l.stop();
+                l.start(monitor)
+            });
         if !started {
             let _ = self.glass_brushes();
             return self.reveal();
         }
         if let Some(l) = self.lens.as_mut() {
             l.set_cover(window.right - window.left, window.bottom - window.top);
-            // Any frame waiting is from the last time.
-            l.forget_frames();
         }
         unsafe { SetTimer(self.hwnd, SHOW_TIMER, SHOW_MS, None) };
     }
@@ -465,6 +477,12 @@ impl Menu {
             .collect();
         let tone = lens::Tone { light: if self.palette.dark { 0.0 } else { 1.0 }, tint: 0.62 };
         if let Some(l) = self.lens.as_mut() {
+            // Only for changes behind the menus: without this, drawing them
+            // counts as a change and they'd be drawn over and over.
+            let w = self.window;
+            let around = |by: i32| RECT { left: w.left - by, top: w.top - by, right: w.right + by, bottom: w.bottom + by };
+            l.watch(Some(around(24)));
+            l.own(Some(around(2)));
             l.render(self.window, &shapes, 0.0, self.scale, tone);
         }
         let _ = self.glass_brushes();
@@ -492,6 +510,8 @@ impl Menu {
                 let _ = KillTimer(self.hwnd, SHOW_TIMER);
             }
             let _ = self.whole.SetOpacity(1.0);
+            let glass = if self.lens.as_ref().is_some_and(|l| l.ready()) { "Mac glass" } else { "Windows' blur" };
+            info!("menu: up in {:.1} ms, {glass}", self.asked.elapsed().as_secs_f32() * 1000.0);
         }
     }
 
@@ -526,9 +546,11 @@ impl Menu {
             ShowWindow(self.hwnd, SW_HIDE);
             let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT.0) as i32);
-            SetTimer(self.hwnd, COOL_TIMER, COOL_MS, None);
         }
         self.panes.clear();
+        if let Some(l) = self.lens.as_mut().filter(|_| self.stage.is_none()) {
+            l.stop();
+        }
     }
 
     /// Clicks go to the panes only.
@@ -1014,15 +1036,6 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 HIDE_TIMER => {
                     with(|m| m.hidden());
-                }
-                COOL_TIMER => {
-                    with(|m| {
-                        if !m.open {
-                            if let Some(l) = m.lens.as_mut().filter(|_| m.stage.is_none()) {
-                                l.stop();
-                            }
-                        }
-                    });
                 }
                 _ => {}
             }

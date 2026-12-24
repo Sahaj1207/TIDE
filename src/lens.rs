@@ -313,12 +313,11 @@ impl Lens {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 mt.SetMultithreadProtected(true);
             }
-            let vs_code = compile(s!("vs"), s!("vs_5_0"))?;
-            let ps_code = compile(s!("ps"), s!("ps_5_0"))?;
+            let (vs_code, ps_code) = shaders()?;
             let mut vs = None;
-            device.CreateVertexShader(blob(&vs_code), None, Some(&mut vs))?;
+            device.CreateVertexShader(vs_code, None, Some(&mut vs))?;
             let mut ps = None;
-            device.CreatePixelShader(blob(&ps_code), None, Some(&mut ps))?;
+            device.CreatePixelShader(ps_code, None, Some(&mut ps))?;
             let mut sampler = None;
             device.CreateSamplerState(
                 &D3D11_SAMPLER_DESC {
@@ -398,15 +397,9 @@ impl Lens {
         }
     }
 
-    /// Let go of any frame waiting: it's from before the glass was hidden.
-    /// The next one is drawn whatever changed.
-    pub fn forget_frames(&mut self) {
-        if let Some(pool) = self.capture.as_ref().and_then(|c| c.pool.as_ref()) {
-            while let Ok(old) = pool.TryGetNextFrame() {
-                let _ = old.Close();
-            }
-        }
-        self.invalidate();
+    /// The screen is being captured now.
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
     }
 
     /// Where the glass's own window draws (desktop px).
@@ -719,6 +712,29 @@ fn swapchain(device: &ID3D11Device, width: u32, height: u32) -> windows::core::R
             None,
         )
     }
+}
+
+/// The compiled shaders, made once for every lens.
+static SHADERS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+
+fn shaders() -> windows::core::Result<(&'static [u8], &'static [u8])> {
+    // Compiling takes a fifth of a second: the first to ask does it, any
+    // others wait for that.
+    let made = SHADERS.get_or_init(|| {
+        let code = |entry, target| compile(entry, target).map(|b| blob(&b).to_vec()).unwrap_or_default();
+        (code(s!("vs"), s!("vs_5_0")), code(s!("ps"), s!("ps_5_0")))
+    });
+    if made.0.is_empty() || made.1.is_empty() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    Ok((&made.0, &made.1))
+}
+
+/// Compile the shaders on another thread, before they're needed.
+pub fn warm() {
+    std::thread::spawn(|| {
+        let _ = shaders();
+    });
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {

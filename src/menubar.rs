@@ -42,6 +42,8 @@ const WM_BAR_NEWS: u32 = WM_APP + 50;
 const WM_BAR_NET: u32 = WM_APP + 51;
 /// What it is now: wparam = `Net::code`.
 const WM_BAR_NET_IS: u32 = WM_APP + 53;
+/// How bright the wallpaper is up there: wparam = 0 to 1000.
+const WM_BAR_LIGHT: u32 = WM_APP + 54;
 /// Test commands (`tide --bar-menu N`): open the menu of slot wparam.
 pub const WM_BAR_TEST: u32 = WM_APP + 52;
 const CLOCK_TIMER: usize = 1;
@@ -272,9 +274,10 @@ fn make(kit: Kit, stage: Option<Rc<StageView>>) -> Result<()> {
         };
         BAR.with(|b| *b.borrow_mut() = Some(bar));
         let staged = with(|b| {
+            b.place();
             b.look_at_wallpaper();
             b.look_at_system();
-            b.place();
+            b.paint();
             b.stage.is_some()
         })
         .unwrap_or(true);
@@ -283,11 +286,14 @@ fn make(kit: Kit, stage: Option<Rc<StageView>>) -> Result<()> {
                 lens::exclude_from_capture(&[hwnd], true);
             }
             let to = hwnd.0;
-            let changed = NetworkStatusChangedEventHandler::new(move |_| {
-                PostMessageW(HWND(to), WM_BAR_NET, WPARAM(0), LPARAM(0));
-                Ok(())
+            std::thread::spawn(move || {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let changed = NetworkStatusChangedEventHandler::new(move |_| {
+                    PostMessageW(HWND(to), WM_BAR_NET, WPARAM(0), LPARAM(0));
+                    Ok(())
+                });
+                let _ = NetworkInformation::NetworkStatusChanged(&changed);
             });
-            let _ = NetworkInformation::NetworkStatusChanged(&changed);
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         under_float(hwnd);
@@ -433,7 +439,6 @@ fn battery() -> Option<Power> {
 fn wallpaper_brightness(screen: (i32, i32), strip: f32) -> f32 {
     use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BACKGROUND};
     use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     let plain = || {
         let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
@@ -447,7 +452,7 @@ fn wallpaper_brightness(screen: (i32, i32), strip: f32) -> f32 {
     let read = || -> Result<f32> {
         unsafe {
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let file = wic.CreateDecoderFromFilename(PCWSTR(path.as_ptr()), None, GENERIC_ACCESS_RIGHTS(FILE_GENERIC_READ.0), WICDecodeMetadataCacheOnDemand)?;
+            let file = wic.CreateDecoderFromFilename(PCWSTR(path.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
             let frame = file.GetFrame(0)?;
             let (mut w, mut h) = (0u32, 0u32);
             frame.GetSize(&mut w, &mut h)?;
@@ -465,7 +470,10 @@ fn wallpaper_brightness(screen: (i32, i32), strip: f32) -> f32 {
             Ok(rows.chunks(4).map(|p| brightness(p[2] as f32, p[1] as f32, p[0] as f32)).sum::<f32>() / (rows.len() / 4) as f32)
         }
     };
-    read().unwrap_or_else(|_| plain())
+    read().unwrap_or_else(|e| {
+        elog!("menu bar: couldn't read the wallpaper: {}", e.message());
+        plain()
+    })
 }
 
 fn brightness(r: f32, g: f32, b: f32) -> f32 {
@@ -490,12 +498,17 @@ impl Bar {
                 px.chunks(4).map(|p| brightness(p[2] as f32, p[1] as f32, p[0] as f32)).sum::<f32>() / (px.len() / 4).max(1) as f32
             }
             None => {
-                let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-                wallpaper_brightness((w, h), HEIGHT * self.scale)
+                // Off this thread: a wallpaper can take a while to open.
+                let (screen, strip, to) = (unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }, HEIGHT * self.scale, self.hwnd.0);
+                std::thread::spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let light = wallpaper_brightness(screen, strip);
+                    PostMessageW(HWND(to), WM_BAR_LIGHT, WPARAM((light * 1000.0) as usize), LPARAM(0));
+                });
+                return;
             }
         };
         self.dark_text = light > BRIGHT;
-        info!("menu bar: the wallpaper is {light:.2} bright up there");
     }
 
     fn look_at_system(&mut self) {
@@ -974,6 +987,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_BAR_LIGHT => {
+            let light = wparam.0 as f32 / 1000.0;
+            with(|b| {
+                b.dark_text = light > BRIGHT;
+                b.paint();
+            });
+            info!("menu bar: the wallpaper is {light:.2} bright up there");
+            LRESULT(0)
+        }
         WM_BAR_NET_IS => {
             with(|b| {
                 b.net = Net::from_code(wparam.0);
@@ -1045,5 +1067,54 @@ mod tests {
         for n in [Net::Off, Net::Wired, Net::Wifi(0), Net::Wifi(2)] {
             assert_eq!(Net::from_code(n.code()), n);
         }
+    }
+
+    #[test]
+    fn a_wallpaper_can_be_read() {
+        // Whatever this PC's is: a real reading, not a failed one.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        assert!((0.0..=1.0).contains(&wallpaper_brightness((1920, 1200), 31.0)));
+    }
+
+    /// `cargo test -- --ignored --nocapture times`: how long the pieces of
+    /// starting take, showing nothing.
+    #[test]
+    #[ignore]
+    fn times_of_starting() {
+        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+        let mut t = std::time::Instant::now();
+        let mut mark = |what: &str| {
+            println!("{what}: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+            t = std::time::Instant::now();
+        };
+        unsafe {
+            let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA }).unwrap();
+            let device = lens::create_device().unwrap();
+            mark("direct3d");
+            let kit = Kit::new(&device).unwrap();
+            mark("kit");
+            let palette = crate::bar::Palette::new(true, Default::default());
+            menu::start(&kit, palette, None).unwrap();
+            mark("menu window");
+            let f = kit.format(14.0, DWRITE_FONT_WEIGHT_NORMAL).unwrap();
+            kit.text("Hello", &f, 300.0, 30.0).unwrap();
+            mark("first text");
+            kit.text("Hello again", &f, 300.0, 30.0).unwrap();
+            mark("next text");
+            let _l = lens::Lens::new(&kit.compositor, HWND(0), 0, Some(device.clone())).unwrap();
+            mark("first lens");
+            let _m = lens::Lens::new(&kit.compositor, HWND(0), 0, Some(device)).unwrap();
+            mark("next lens");
+            tasks::windows();
+            mark("open windows");
+            wallpaper_brightness((1920, 1200), 31.0);
+            mark("wallpaper");
+            network();
+            mark("network");
+        }
+        // See `end`: the usual clean-up stalls.
+        crate::end();
     }
 }

@@ -383,7 +383,7 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             // Windows' taskbar goes first, so the Dock appears once, in its
             // place, instead of above the taskbar and then jumping down
             // while the taskbar slides away over it.
-            crate::taskbar::start();
+            crate::taskbar::settle();
             if crate::taskbar::wanted() {
                 crate::taskbar::wait_for_room();
             }
@@ -632,16 +632,20 @@ impl DockApp {
         if self.hidden {
             return;
         }
-        // What was captured before is from before it hid.
-        if let Some(l) = self.lens.as_mut().filter(|_| self.stage.is_none()) {
-            l.forget_frames();
-        }
+        self.fresh_glass();
         self.dock.show(x);
         self.widen();
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         self.start_motion();
+    }
+
+    /// Capture the screen again if that stopped while the Dock was away.
+    fn fresh_glass(&mut self) {
+        if self.lens.as_ref().is_some_and(|l| !l.capturing()) {
+            self.start_capture();
+        }
     }
 
     /// The pointer left the Dock: it goes, or its icons shrink back.
@@ -690,6 +694,15 @@ impl DockApp {
         }
         if l.take_frame() {
             self.render_glass();
+        }
+    }
+
+    /// Away from the screen: nothing to capture for.
+    fn rest_glass(&mut self) {
+        if self.stage.is_none() && self.dock.gone() && !self.waiting {
+            if let Some(l) = self.lens.as_mut() {
+                l.stop();
+            }
         }
     }
 
@@ -955,6 +968,7 @@ impl DockApp {
             self.pump.run(false);
             self.settle_region();
             self.ask_icons();
+            self.rest_glass();
             if self.frames > 2 {
                 info!("dock motion: settled after {} frames, longest frame's work {:.1} ms", self.frames, self.frame_work);
             }
@@ -996,6 +1010,8 @@ impl DockApp {
             if !self.waiting {
                 self.waiting = true;
                 unsafe { SetTimer(self.hwnd, EDGE_TIMER, EDGE_MS, None) };
+                // The glass is ready by the time the Dock comes.
+                self.fresh_glass();
             }
             return;
         }
@@ -1019,6 +1035,7 @@ impl DockApp {
             unsafe {
                 let _ = KillTimer(self.hwnd, EDGE_TIMER);
             }
+            self.rest_glass();
         }
         if self.hold == Hold::No {
             self.leave();
@@ -1713,7 +1730,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DOCK_LENS => {
             with_dock(|d| {
-                if !d.hidden && !d.dock.gone() && d.lens.as_mut().map(|l| l.take_frame()).unwrap_or(false) {
+                if !d.hidden && (d.waiting || !d.dock.gone()) && d.lens.as_mut().map(|l| l.take_frame()).unwrap_or(false) {
                     d.render_glass();
                 }
             });
