@@ -228,7 +228,7 @@ works at once and is saved; Reset puts it all back.
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
 | Memory | ~90 MB with everything running, and back to it a few seconds after Search closes, whatever was looked at; 31 MB of it is the graphics driver |
 | The helper, only while Search is open | ~43 MB, gone 4 s after |
-| The program | 1.6 MB; the setup 4.9 MB with FLOAT in it |
+| The program | 1.6 MB; the setup 5.5 MB with FLOAT in it |
 | Start, all of TIDE | ~380 ms; ~150 ms of it the Dock and the Menu Bar |
 | CPU, Dock hidden | ~0.2% of one core |
 | CPU, Dock out | under 1% of one core over a still desktop, more when things move behind it |
