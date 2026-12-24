@@ -18,12 +18,12 @@
 //!                        it away; --dock-bounce N, --dock-attention N and
 //!                        --dock-press N (-1 lets go) show those, for tests;
 //!                        --dock-menu N opens its menu (-1: the Dock's own),
-//!                        --dock-settings the settings, --dock-show N slides
-//!                        a hidden Dock in; --dock-lift N, --dock-carry N,
+//!                        --dock-settings N the Settings window's Nth section,
+//!                        --dock-show N slides a hidden Dock in; --dock-lift N, --dock-carry N,
 //!                        --dock-away and --dock-drop drag an icon
 //!   tide --bar-menu N    open the menu of the Menu Bar's Nth item, for tests
-//!   tide --set NAME V    change a setting: size, peak (numbers), magnify,
-//!                        autohide, intoicon, menubar (on or off)
+//!   tide --set NAME V    change a setting (prefs.rs has their names): a
+//!                        number, on or off, or a choice's place from 0
 //! Starting options:
 //!   --stage              draw over a stand-in desktop (glass visible in screenshots)
 //!   --bench N            open and close N times, then log the timings
@@ -53,7 +53,9 @@ mod power;
 mod prefs;
 mod preview;
 mod rank;
+mod screen;
 mod search;
+mod settings;
 mod spring;
 mod stage;
 mod taskbar;
@@ -111,8 +113,8 @@ const COOL_TIMER: usize = 3;
 /// Opens anyway if Mac glass is slow to arrive.
 const APPEAR_TIMER: usize = 4;
 /// How long the capture stays ready after the bar closes, so reopening is
-/// instant. While the bar is hidden nothing is read or drawn.
-const KEEP_WARM_MS: u32 = 3 * 60 * 1000;
+/// instant. While the bar is hidden nothing is drawn.
+const KEEP_WARM_MS: u32 = 60 * 1000;
 /// The longest a cold open waits for its first Mac glass frame.
 const APPEAR_WAIT_MS: u32 = 80;
 /// Clipboard text format (CF_UNICODETEXT).
@@ -238,10 +240,10 @@ fn ui_settings() -> (windows::UI::Color, bool) {
     match UISettings::new() {
         Ok(s) => {
             let accent = s.GetColorValue(UIColorType::Accent).unwrap_or(fallback);
-            let motion = s.AnimationsEnabled().unwrap_or(true);
+            let motion = s.AnimationsEnabled().unwrap_or(true) && prefs::get().motion != 2;
             (accent, motion)
         }
-        Err(_) => (fallback, true),
+        Err(_) => (fallback, prefs::get().motion != 2),
     }
 }
 
@@ -270,8 +272,111 @@ fn quit() {
 
 fn palette(stage_light: Option<bool>) -> bar::Palette {
     let (accent, _) = ui_settings();
-    let dark = stage_light.map(|l| !l).unwrap_or_else(dark_theme);
+    let dark = match prefs::get().look {
+        1 => false,
+        2 => true,
+        _ => stage_light.map(|l| !l).unwrap_or_else(dark_theme),
+    };
     bar::Palette::new(dark, accent)
+}
+
+/// The appearance or the accent colour changed.
+fn repaint() {
+    let light = with_app(|app| app.stage.as_ref().map(|s| s.light)).flatten();
+    let now = palette(light);
+    with_app(|app| {
+        let _ = app.bar.set_palette(now);
+        if app.state == State::Shown {
+            app.redraw();
+            app.render_glass();
+        }
+    });
+    dockwin::set_palette(now);
+    menu::set_palette(now);
+    settings::set_palette(now);
+}
+
+/// Use Mac glass where it's allowed and wanted, else Windows' own blur.
+fn choose_glass() {
+    let on = lens::available() && prefs::get().liquid();
+    if with_app(|app| app.stage.is_some()).unwrap_or(true) {
+        return;
+    }
+    dockwin::set_liquid(on);
+    menu::set_liquid(on);
+    menubar::set_liquid(on);
+    with_app(|app| app.set_liquid(on));
+}
+
+/// The settings changed (see `settings::change`).
+fn changed(was: prefs::Prefs, p: prefs::Prefs) {
+    if was.look != p.look {
+        repaint();
+    }
+    if was.glass != p.glass {
+        choose_glass();
+    }
+    if was.files != p.files {
+        // Search afresh next time.
+        with_app(|app| {
+            app.searched = None;
+            app.files.clear();
+            app.files_for.clear();
+        });
+    }
+    if was.shortcut != p.shortcut {
+        if let Some((hwnd, false)) = with_app(|app| (app.hwnd, app.stage.is_some())) {
+            info!("shortcut {}", take_shortcut(hwnd));
+        }
+    }
+}
+
+/// The shortcut that opens Search now: its place in `prefs::SHORTCUT`, or
+/// more than those if none could be had.
+static SHORTCUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn shortcut() -> Option<u8> {
+    let n = SHORTCUT.load(std::sync::atomic::Ordering::Relaxed);
+    ((n as usize) < prefs::SHORTCUT.len()).then_some(n)
+}
+
+/// Listen for the shortcut the user chose, or if another app holds it, the
+/// first that's free. Says which.
+fn take_shortcut(hwnd: HWND) -> String {
+    const KEYS: [HOT_KEY_MODIFIERS; 4] = [MOD_ALT, MOD_CONTROL, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0), HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0)];
+    let chosen = prefs::get().shortcut as usize;
+    unsafe {
+        UnregisterHotKey(hwnd, HOTKEY);
+    }
+    // Alt+Space's stand-in is Win+Alt+Space, then the others.
+    let order = [chosen, 2, 3, 0, 1];
+    let got = order.into_iter().find(|&i| unsafe { RegisterHotKey(hwnd, HOTKEY, KEYS[i] | MOD_NOREPEAT, VK_SPACE.0 as u32) }.as_bool());
+    SHORTCUT.store(got.map_or(u8::MAX, |i| i as u8), std::sync::atomic::Ordering::Relaxed);
+    match got {
+        Some(i) if i == chosen => prefs::SHORTCUT[i].into(),
+        Some(i) => format!("{} ({} is taken by another app)", prefs::SHORTCUT[i], prefs::SHORTCUT[chosen]),
+        None => "none (all are taken; run tide.exe to open)".into(),
+    }
+}
+
+/// Ask Windows to run TIDE at full speed. Its windows are never the ones in
+/// front, so on a busy laptop Windows would slow it down as background
+/// work, and the Dock would stutter. It only works while something moves.
+fn stay_quick() {
+    use windows::Win32::System::Threading::*;
+    let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const _, std::mem::size_of_val(&state) as u32);
+    }
+    drawing_thread();
+}
+
+/// This thread draws (or says when to): it goes before background work.
+fn drawing_thread() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
 }
 
 /// The monitor the user is working on: the active window's, else the primary.
@@ -308,7 +413,7 @@ fn placement(work: RECT, scale: f32) -> (i32, i32) {
 
 impl App {
     fn tone(&self) -> lens::Tone {
-        lens::Tone { light: if self.bar.palette().dark { 0.0 } else { 1.0 }, tint: 0.45 }
+        lens::Tone { light: if self.bar.palette().dark { 0.0 } else { 1.0 }, tint: prefs::get().tint }
     }
 
     fn lens_shapes(&self) -> Vec<lens::LensShape> {
@@ -364,7 +469,7 @@ impl App {
     /// Files from the index for the stage too (its screenshots show file
     /// names), only when asked with --files.
     fn stage_files(&self) -> bool {
-        self.stage.is_none() || std::env::args().any(|a| a == "--files")
+        prefs::get().files && (self.stage.is_none() || std::env::args().any(|a| a == "--files"))
     }
 
     /// Files arrived: show them, keeping the chosen row chosen.
@@ -432,8 +537,8 @@ impl App {
 
     /// One display frame while the glass moves.
     fn frame(&mut self) {
-        let now = Instant::now();
-        let mut dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        let now = self.pump.beat();
+        let mut dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05) * prefs::get().speed();
         // --slow: an eighth of the speed, to watch (and screenshot) motion.
         static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SLOW.get_or_init(|| std::env::args().any(|a| a == "--slow")) {
@@ -711,6 +816,30 @@ impl App {
         }
     }
 
+
+    /// Mac glass may be used, or no longer.
+    fn set_liquid(&mut self, on: bool) {
+        if self.lens.is_some() == on {
+            return;
+        }
+        if !on {
+            self.lens = None;
+            let _ = self.bar.set_glass(None);
+            lens::exclude_from_capture(&[self.hwnd], false);
+            return;
+        }
+        if !lens::exclude_from_capture(&[self.hwnd], true) {
+            return;
+        }
+        match lens::Lens::new(self.bar.compositor(), self.hwnd, WM_LENS, Some(self.device.clone())) {
+            Ok(l) => {
+                l.prepare(active_monitor());
+                self.lens = Some(l);
+                info!("memory with mac glass {:.1} MB", memory_mb());
+            }
+            Err(e) => elog!("mac glass unavailable: {}", e.message()),
+        }
+    }
 
     /// Mac glass for both pieces, each from its own brush.
     fn use_lens_brushes(&mut self) {
@@ -1070,6 +1199,9 @@ struct Pump {
     on: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     /// A frame is posted and not yet handled: don't pile them up.
     pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the display last showed a frame, microseconds after `since`.
+    shown: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    since: Instant,
 }
 
 impl Pump {
@@ -1077,28 +1209,40 @@ impl Pump {
         use std::sync::atomic::Ordering;
         let on = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (o, p, h) = (on.clone(), pending.clone(), hwnd.0);
-        std::thread::spawn(move || loop {
-            {
-                let (lock, wake) = &*o;
-                let Ok(mut running) = lock.lock() else { return };
-                while !*running {
-                    running = match wake.wait(running) {
-                        Ok(r) => r,
-                        Err(_) => return,
-                    };
+        let shown = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let since = Instant::now();
+        let (o, p, h, at) = (on.clone(), pending.clone(), hwnd.0, shown.clone());
+        std::thread::spawn(move || {
+            drawing_thread();
+            loop {
+                {
+                    let (lock, wake) = &*o;
+                    let Ok(mut running) = lock.lock() else { return };
+                    while !*running {
+                        running = match wake.wait(running) {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        };
+                    }
                 }
-            }
-            if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-            if !p.swap(true, Ordering::AcqRel) {
-                unsafe {
-                    PostMessageW(HWND(h), msg, WPARAM(0), LPARAM(0));
+                if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                at.store(since.elapsed().as_micros() as u64, Ordering::Release);
+                if !p.swap(true, Ordering::AcqRel) {
+                    unsafe {
+                        PostMessageW(HWND(h), msg, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         });
-        Pump { on, pending }
+        Pump { on, pending, shown, since }
+    }
+
+    /// When the display showed its last frame: what to move by, as this
+    /// thread may get to it a little sooner or later each time.
+    fn beat(&self) -> Instant {
+        self.since + std::time::Duration::from_micros(self.shown.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn run(&self, on: bool) {
@@ -1335,8 +1479,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
+            let t = Instant::now();
             menubar::quit();
+            let bar = t.elapsed().as_millis();
             dockwin::quit();
+            info!("quit: Menu Bar {bar} ms, Dock and taskbar {} ms", t.elapsed().as_millis() - bar);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1372,25 +1519,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ACCESS => {
-            with_app(|app| {
-                if lens::available() && app.stage.is_none() {
-                    dockwin::glass_allowed();
-                    menu::glass_allowed();
-                    menubar::glass_allowed();
-                }
-                if lens::available() && app.stage.is_none() && app.lens.is_none() {
-                    if lens::exclude_from_capture(&[app.hwnd], true) {
-                        match lens::Lens::new(app.bar.compositor(), app.hwnd, WM_LENS, Some(app.device.clone())) {
-                            Ok(l) => {
-                                l.prepare(active_monitor());
-                                app.lens = Some(l);
-                                info!("memory with mac glass {:.1} MB", memory_mb());
-                            }
-                            Err(e) => elog!("mac glass unavailable: {}", e.message()),
-                        }
-                    }
-                }
-            });
+            choose_glass();
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1553,18 +1682,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(1)
         }
         WM_SETTINGCHANGE => {
-            // Dark/light or accent colour changed.
-            with_app(|app| {
-                if app.stage.is_none() {
-                    let _ = app.bar.set_palette(palette(None));
-                    dockwin::set_palette(palette(None));
-                    menu::set_palette(palette(None));
-                    menubar::refresh_look();
-                    if app.state == State::Shown {
-                        app.redraw();
-                    }
-                }
-            });
+            // Dark/light or accent colour changed; or the wallpaper.
+            if with_app(|app| app.stage.is_none()).unwrap_or(false) {
+                repaint();
+                menubar::refresh_look();
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
@@ -1719,7 +1841,7 @@ fn send_to_running(args: &[String]) -> bool {
                 v => v.parse::<f32>().ok(),
             };
             let dock = FindWindowW(dockwin::CLASS, None);
-            if let (Some(i), Some(v), true) = (dockwin::SETTINGS.iter().position(|s| *s == name), number, dock.0 != 0) {
+            if let (Some(i), Some(v), true) = (prefs::NAMES.iter().position(|s| *s == name), number, dock.0 != 0) {
                 PostMessageW(dock, dockwin::WM_DOCK_SET, WPARAM(i), LPARAM((v * 100.0).round() as isize));
             }
         } else if let Some(name) = arg("--key") {
@@ -1763,6 +1885,11 @@ fn main() -> windows::core::Result<()> {
     let bench: Option<u32> = args.iter().position(|a| a == "--bench").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
 
     info!("memory at start {:.1} MB", memory_mb());
+    stay_quick();
+    if stage_mode {
+        // The stand-in desktop always starts the same, and saves nothing.
+        prefs::pretend(prefs::Prefs { auto_hide: args.iter().any(|a| a == "--autohide"), ..Default::default() });
+    }
     // Ready by the time the first window wants glass.
     lens::warm();
     let with_dock = bench.is_none() && !args.iter().any(|a| a == "--no-dock");
@@ -1871,7 +1998,8 @@ fn main() -> windows::core::Result<()> {
             let started = kit::Kit::new(&dock_device).and_then(|kit| {
                 menu::start(&kit, dock_palette, dock_stage.clone())?;
                 dockwin::start(&kit, dock_palette, dock_stage.clone())?;
-                menubar::start(&kit, dock_stage, dockwin::wants_menu_bar());
+                settings::start(&kit, dock_palette, dock_stage.clone());
+                menubar::start(&kit, dock_stage, prefs::get().menu_bar);
                 Ok(())
             });
             match started {
@@ -1893,14 +2021,8 @@ fn main() -> windows::core::Result<()> {
             with_app(|app| app.field.insert(q));
         }
 
-        // Alt+Space, as Spotlight's Cmd+Space. If another app holds it, say so.
-        let hotkey = if RegisterHotKey(hwnd, HOTKEY, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).as_bool() {
-            "Alt+Space"
-        } else if RegisterHotKey(hwnd, HOTKEY, MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_SPACE.0 as u32).as_bool() {
-            "Win+Alt+Space (Alt+Space is taken by another app)"
-        } else {
-            "none (both shortcuts are taken; run tide.exe to open)"
-        };
+        // The stage is only for pictures: it takes no shortcut.
+        let hotkey = if stage_mode { "none on the stage".into() } else { take_shortcut(hwnd) };
 
         if !stage_mode {
             let h = hwnd.0;

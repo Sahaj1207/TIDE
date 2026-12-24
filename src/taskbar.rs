@@ -11,10 +11,14 @@
 
 use crate::info;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, ShowWindow, ShowWindowAsync, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, QS_SENDMESSAGE, SW_HIDE, SW_SHOWNA};
 
 fn file() -> PathBuf {
     crate::index::usage_path().with_file_name("taskbar.tsv")
@@ -52,6 +56,15 @@ fn write(s: &State) {
         text.push_str(&format!("before\t{b}\n"));
     }
     let _ = std::fs::write(file(), text);
+}
+
+/// Change what's written down.
+fn note(f: impl FnOnce(&mut State)) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = read();
+    f(&mut s);
+    write(&s);
 }
 
 /// The taskbar's windows: the main one and one per other display.
@@ -109,30 +122,107 @@ fn start() {
     }
 }
 
-/// Hide the taskbar (and remember to keep it hidden).
-pub fn hide() {
-    let mut s = read();
-    s.wanted = true;
-    if s.before.is_none() {
-        let Some(state) = auto_hide_state() else { return };
-        s.before = Some(state);
+/// Put the taskbar out of sight, then set it to hide itself.
+///
+/// In that order: the setting keeps Explorer busy for half a second, and
+/// it can't take its windows away meanwhile.
+fn hide() {
+    let t = Instant::now();
+    let before = match read().before {
+        Some(b) => b,
+        None => {
+            let Some(state) = auto_hide_state() else { return };
+            note(|s| s.before = Some(state));
+            state
+        }
+    };
+    for w in trays() {
+        unsafe { ShowWindow(w, SW_HIDE) };
     }
-    write(&s);
-    let state = s.before.unwrap_or(0) | ABS_AUTOHIDE;
-    set_auto_hide_state(state);
-    keep_hidden();
-    info!("taskbar: hidden");
+    AWAY.store(true, Ordering::Release);
+    let away = t.elapsed().as_millis();
+    // Explorer's needed to make room for the Dock and the Menu Bar first.
+    while SETTING.load(Ordering::Acquire) == WAIT {
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    if SETTING.load(Ordering::Acquire) == STOP {
+        return;
+    }
+    let from = Instant::now();
+    set_auto_hide_state(before | ABS_AUTOHIDE);
+    watch();
+    info!("taskbar: out of sight in {away} ms, set to hide in {} ms more", from.elapsed().as_millis());
 }
 
-/// Putting it away at start, on another thread: Explorer takes a third of a
-/// second over it.
-static GOING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+/// Which watch is on. Held while one looks and hides, so that none can hide
+/// a taskbar that's just been shown again.
+static WATCH: Mutex<u32> = Mutex::new(0);
+
+/// Explorer shows its taskbar again up to half a second after a change to
+/// its setting: hide it as it comes, for a second and a half.
+fn watch() {
+    let mine = end_watch();
+    std::thread::spawn(move || {
+        for _ in 0..75 {
+            {
+                let on = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+                if *on != mine {
+                    return;
+                }
+                keep_hidden();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+fn end_watch() -> u32 {
+    let mut on = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    *on = on.wrapping_add(1);
+    *on
+}
+
+/// What goes on with the taskbar, one thing after the other, on a thread of
+/// its own: Explorer takes up to a second over each.
+static GOING: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The taskbar's windows are gone.
+static AWAY: AtomicBool = AtomicBool::new(false);
+/// May its setting change yet?
+static SETTING: AtomicU8 = AtomicU8::new(GO);
+const WAIT: u8 = 0;
+const GO: u8 = 1;
+const STOP: u8 = 2;
+
+fn next(job: fn()) {
+    let mut going = GOING.lock().unwrap_or_else(|e| e.into_inner());
+    let last = going.take();
+    *going = Some(std::thread::spawn(move || {
+        if let Some(l) = last {
+            let _ = l.join();
+        }
+        job();
+    }));
+}
+
+/// The user turned hiding on or off. Returns at once.
+pub fn set(hidden: bool) {
+    note(|s| s.wanted = hidden);
+    next(if hidden { hide } else { restore });
+}
+
+/// Explorer started again: its taskbar is back.
+pub fn again() {
+    if wanted() {
+        next(hide);
+    }
+}
 
 /// Put the taskbar away if it's wanted so, while TIDE gets ready. Unless
 /// `Going::keep` is called, it comes back when this is dropped: with no Dock
 /// there must be a taskbar.
 pub fn begin() -> Going {
-    *GOING.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::spawn(start));
+    SETTING.store(WAIT, Ordering::Release);
+    next(start);
     Going { keep: false }
 }
 
@@ -144,22 +234,52 @@ impl Going {
     /// The Dock is up.
     pub fn keep(&mut self) {
         self.keep = true;
+        SETTING.store(GO, Ordering::Release);
     }
 }
 
 impl Drop for Going {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        SETTING.store(STOP, Ordering::Release);
         settle();
-        if !self.keep && wanted() {
+        if wanted() {
             restore();
         }
     }
 }
 
-/// Wait for `begin` to finish.
+/// Wait until the taskbar is out of sight, if it's going at all.
+pub fn wait_until_away() {
+    wait(|| AWAY.load(Ordering::Acquire));
+}
+
+/// Wait until nothing more happens to the taskbar.
 pub fn settle() {
+    let _ = SETTING.compare_exchange(WAIT, GO, Ordering::AcqRel, Ordering::Acquire);
+    wait(|| false);
     if let Some(t) = GOING.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = t.join();
+    }
+}
+
+/// Wait for `done`, or for the taskbar's thread to finish, answering other
+/// programs meanwhile: Explorer tells every window that the screen's room
+/// changed, and waits for each to say it heard.
+fn wait(done: impl Fn() -> bool) {
+    while !done() && GOING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|t| !t.is_finished()) {
+        answer(5);
+    }
+}
+
+fn answer(ms: u32) {
+    let mut m = MSG::default();
+    unsafe {
+        MsgWaitForMultipleObjects(None, false, ms, QS_SENDMESSAGE);
+        // Looking for a message runs what others sent; none is taken out.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
 }
 
@@ -168,7 +288,7 @@ pub fn settle() {
 pub fn wait_for_room() {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SystemParametersInfoW, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while start.elapsed().as_millis() < 400 {
         let mut work = RECT::default();
         unsafe {
@@ -177,17 +297,18 @@ pub fn wait_for_room() {
                 return;
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        answer(15);
     }
 }
 
 /// Hide any of the taskbar's windows that came back (Explorer restarted, a
-/// display was added). Cheap: a few window lookups.
+/// display was added). Cheap: a few window lookups, and no waiting for
+/// Explorer.
 pub fn keep_hidden() {
     for t in trays() {
         unsafe {
             if IsWindowVisible(t).as_bool() {
-                ShowWindow(t, SW_HIDE);
+                ShowWindowAsync(t, SW_HIDE);
             }
         }
     }
@@ -196,35 +317,27 @@ pub fn keep_hidden() {
 /// Show the taskbar again as it was set, keeping the user's wish (TIDE
 /// quitting, or stopping for a moment).
 pub fn restore() {
-    let mut s = read();
-    for t in trays() {
-        unsafe { ShowWindow(t, SW_SHOWNA) };
+    let t = Instant::now();
+    end_watch();
+    AWAY.store(false, Ordering::Release);
+    for w in trays() {
+        unsafe { ShowWindowAsync(w, SW_SHOWNA) };
     }
-    if let Some(before) = s.before.take() {
+    if let Some(before) = read().before {
         set_auto_hide_state(before);
-        info!("taskbar: shown again");
-    }
-    write(&s);
-}
-
-/// Record the wish for the next start, touching nothing now (TIDE isn't
-/// running, so there's no Dock to stand in for the taskbar).
-pub fn want(hide: bool) {
-    if hide {
-        let mut s = read();
-        s.wanted = true;
-        write(&s);
-    } else {
-        show();
+        // Only once it's done: stopped before, the next start does it.
+        note(|s| s.before = None);
+        info!("taskbar: shown again in {} ms", t.elapsed().as_millis());
     }
 }
 
-/// The user turned hiding off.
-pub fn show() {
-    restore();
-    let mut s = read();
-    s.wanted = false;
-    write(&s);
+/// `tide --taskbar`, when TIDE isn't running: for the next start. Hiding
+/// touches nothing now, as there's no Dock to stand in for the taskbar.
+pub fn want(hidden: bool) {
+    note(|s| s.wanted = hidden);
+    if !hidden {
+        restore();
+    }
 }
 
 #[cfg(test)]

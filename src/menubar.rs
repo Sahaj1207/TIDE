@@ -14,16 +14,19 @@
 use crate::dockwin::{self, StageView};
 use crate::kit::{paint, rgba, Kit};
 use crate::menu::{self, Anchor, Pick, Row};
+use crate::prefs::{self, Prefs};
 use crate::{elog, info, lens, power, tasks};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::Vector2;
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, LOCALE_SSHORTDATE, TIME_NOSECONDS};
+use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, LOCALE_SSHORTDATE, TIME_FORMAT_FLAGS, TIME_NOSECONDS};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -46,6 +49,8 @@ const WM_BAR_NET_IS: u32 = WM_APP + 53;
 const WM_BAR_LIGHT: u32 = WM_APP + 54;
 /// Test commands (`tide --bar-menu N`): open the menu of slot wparam.
 pub const WM_BAR_TEST: u32 = WM_APP + 52;
+/// Explorer said where the bar goes (`ROOM`).
+const WM_BAR_ROOM: u32 = WM_APP + 55;
 const CLOCK_TIMER: usize = 1;
 const ABN_POSCHANGED: usize = 1;
 
@@ -65,7 +70,7 @@ mod cmd {
     pub const SETTINGS: u32 = 2;
     pub const STORE: u32 = 3;
     pub const FORCE_QUIT: u32 = 4;
-    pub const DOCK_SETTINGS: u32 = 5;
+    pub const TIDE_SETTINGS: u32 = 5;
     pub const TASKBAR: u32 = 6;
     pub const SLEEP: u32 = 7;
     pub const RESTART: u32 = 8;
@@ -297,7 +302,7 @@ fn make(kit: Kit, stage: Option<Rc<StageView>>) -> Result<()> {
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         under_float(hwnd);
-        next_minute(hwnd);
+        next_tick(hwnd);
         Ok(())
     }
 }
@@ -308,6 +313,7 @@ pub fn quit() {
     let bar = BAR.with(|b| b.borrow_mut().take());
     if let Some(bar) = bar {
         unsafe {
+            ShowWindow(bar.hwnd, SW_HIDE);
             if bar.appbar {
                 SHAppBarMessage(ABM_REMOVE, &mut appbar(bar.hwnd));
             }
@@ -316,14 +322,30 @@ pub fn quit() {
     }
 }
 
-/// Mac glass may be used: keep the bar out of what it captures.
-pub fn glass_allowed() {
-    GLASS.with(|g| g.set(true));
+/// Mac glass is used or not: keep the bar out of what it captures.
+pub fn set_liquid(on: bool) {
+    GLASS.with(|g| g.set(on));
     with(|b| {
         if b.stage.is_none() {
-            lens::exclude_from_capture(&[b.hwnd], true);
+            lens::exclude_from_capture(&[b.hwnd], on);
         }
     });
+}
+
+/// The settings changed.
+pub fn changed(was: Prefs, p: Prefs) {
+    if was.menu_bar != p.menu_bar {
+        return set_shown(p.menu_bar);
+    }
+    let mine = |p: &Prefs| (p.percent, p.date, p.seconds, p.clock);
+    if mine(&was) != mine(&p) {
+        with(|b| {
+            b.look_at_system();
+            b.painted = None;
+            b.paint();
+            next_tick(b.hwnd);
+        });
+    }
 }
 
 /// Something went full screen (or stopped).
@@ -359,6 +381,45 @@ fn appbar(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_BAR_NEWS, uEdge: ABE_TOP, ..Default::default() }
 }
 
+/// Ask Explorer for the top `h` px of `monitor`, and keep them.
+fn room_for(hwnd: HWND, monitor: RECT, h: i32) -> RECT {
+    let mut abd = appbar(hwnd);
+    abd.rc = RECT { bottom: monitor.top + h, ..monitor };
+    unsafe {
+        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        abd.rc.bottom = abd.rc.top + h;
+        SHAppBarMessage(ABM_SETPOS, &mut abd);
+    }
+    abd.rc
+}
+
+/// Where Explorer last said the bar goes.
+static ROOM: Mutex<Option<RECT>> = Mutex::new(None);
+
+/// Other bars came or went: ask for the room again, off this thread.
+/// Explorer is busy just then, and may take a quarter of a second to answer.
+fn ask_for_room(hwnd: HWND) {
+    /// 0: nobody's asking, 1: asking, 2: asking, and it changed since.
+    static ASKING: AtomicU8 = AtomicU8::new(0);
+    if ASKING.swap(2, Ordering::AcqRel) != 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            ASKING.store(1, Ordering::Release);
+            let (monitor, scale) = dockwin::main_display();
+            let r = room_for(hwnd, monitor, (HEIGHT * scale).round() as i32);
+            *ROOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            if ASKING.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                break;
+            }
+        }
+        unsafe {
+            PostMessageW(hwnd, WM_BAR_ROOM, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
 /// FLOAT's island hangs over the Menu Bar, as a MacBook's notch does.
 unsafe fn under_float(hwnd: HWND) {
     // Behind FLOAT would be behind the stand-in desktop.
@@ -372,11 +433,13 @@ unsafe fn under_float(hwnd: HWND) {
     }
 }
 
-/// Wake when the clock's next minute starts.
-unsafe fn next_minute(hwnd: HWND) {
-    let t = GetLocalTime();
-    let ms = 60_000 - (t.wSecond as u32 * 1000 + t.wMilliseconds as u32).min(59_999);
-    SetTimer(hwnd, CLOCK_TIMER, ms + 20, None);
+/// Wake when the clock changes next: at the next minute, or second.
+fn next_tick(hwnd: HWND) {
+    unsafe {
+        let t = GetLocalTime();
+        let ms = if prefs::get().seconds { 1000 - (t.wMilliseconds as u32).min(999) } else { 60_000 - (t.wSecond as u32 * 1000 + t.wMilliseconds as u32).min(59_999) };
+        SetTimer(hwnd, CLOCK_TIMER, ms + 20, None);
+    }
 }
 
 fn wide(f: impl Fn(Option<&mut [u16]>) -> i32) -> String {
@@ -385,13 +448,29 @@ fn wide(f: impl Fn(Option<&mut [u16]>) -> i32) -> String {
     String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize])
 }
 
-/// "Thu 24 Dec  2:05 PM", day and month in the order Windows is set to.
-fn clock() -> String {
+/// "Thu 24 Dec  2:05 PM", day and month in the order Windows is set to,
+/// and what the user chose to see.
+fn clock(p: &Prefs) -> String {
     unsafe {
+        let own = HSTRING::from(match (p.clock, p.seconds) {
+            (1, false) => "h:mm tt",
+            (1, true) => "h:mm:ss tt",
+            (_, false) => "HH:mm",
+            _ => "HH:mm:ss",
+        });
+        // Windows' own way, with or without the seconds.
+        let (flags, format) = match (p.clock, p.seconds) {
+            (0, true) => (TIME_FORMAT_FLAGS(0), PCWSTR::null()),
+            (0, false) => (TIME_NOSECONDS, PCWSTR::null()),
+            _ => (TIME_FORMAT_FLAGS(0), PCWSTR(own.as_ptr())),
+        };
+        let time = wide(|b| GetTimeFormatEx(PCWSTR::null(), flags, None, format, b));
+        if !p.date {
+            return time;
+        }
         let short = wide(|b| GetLocaleInfoEx(PCWSTR::null(), LOCALE_SSHORTDATE, b));
         let format = HSTRING::from(date_format(&short));
         let date = wide(|b| GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), None, &format, b, PCWSTR::null()));
-        let time = wide(|b| GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), b));
         format!("{date}  {time}")
     }
 }
@@ -514,12 +593,19 @@ impl Bar {
     fn look_at_system(&mut self) {
         // The stage always shows the same: its screenshots get shared.
         if self.stage.is_some() {
-            self.clock = "Thu 24 Dec  9:41 AM".into();
+            let p = prefs::get();
+            let time = match (p.clock, p.seconds) {
+                (2, false) => "09:41",
+                (2, true) => "09:41:07",
+                (_, true) => "9:41:07 AM",
+                _ => "9:41 AM",
+            };
+            self.clock = if p.date { format!("Thu 24 Dec  {time}") } else { time.into() };
             self.net = Net::Wifi(2);
             self.power = Some(Power { percent: 82, charging: std::env::args().any(|a| a == "--charging") });
             return;
         }
-        self.clock = clock();
+        self.clock = clock(&prefs::get());
         ask_network(self.hwnd);
         self.power = battery();
     }
@@ -535,13 +621,13 @@ impl Bar {
                 if !self.appbar {
                     self.appbar = SHAppBarMessage(ABM_NEW, &mut abd) != 0;
                 }
-                abd.rc = RECT { bottom: monitor.top + h, ..monitor };
-                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc.bottom = abd.rc.top + h;
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
-                abd.rc
+                room_for(self.hwnd, monitor, h)
             },
         };
+        self.stand_at(r);
+    }
+
+    fn stand_at(&mut self, r: RECT) {
         let moved = self.window != r;
         self.window = r;
         if moved {
@@ -581,8 +667,15 @@ impl Bar {
         let icon = |iw: f32| (iw + 2.0 * ICON_PAD) * s;
         // From the right edge in.
         let mut right = vec![(Slot::Clock, Some(clock), cw + 2.0 * PAD * s), (Slot::Controls, None, icon(16.0)), (Slot::Search, None, icon(14.0))];
-        if self.power.is_some() {
-            right.push((Slot::Battery, None, icon(26.0)));
+        if let Some(p) = self.power {
+            if prefs::get().percent {
+                // The number to the icon's left, a little smaller.
+                let small = self.kit.format((TEXT - 1.0) * s, DWRITE_FONT_WEIGHT_NORMAL)?;
+                let (l, tw) = self.kit.text(&format!("{}%", p.percent), &small, 100.0 * s, h)?;
+                right.push((Slot::Battery, Some(l), icon(26.0) + tw + 3.0 * s));
+            } else {
+                right.push((Slot::Battery, None, icon(26.0)));
+            }
         }
         right.push((Slot::Wifi, None, icon(17.0)));
         let mut drawn: Vec<(Slot, Option<IDWriteTextLayout>, f32, f32)> = Vec::new();
@@ -614,7 +707,12 @@ impl Bar {
                 match slot {
                     Slot::Tide => waves(dc, &ink, cx, cy, s)?,
                     Slot::Wifi => network_icon(dc, &ink, &faint, cx, cy, s, net)?,
-                    Slot::Battery => battery_icon(dc, &ink, &faint, cx, cy, s, power.unwrap_or(Power { percent: 0, charging: false }))?,
+                    Slot::Battery => {
+                        if let Some(l) = text {
+                            dc.DrawTextLayout(D2D_POINT_2F { x: (x + ICON_PAD * s).round(), y: 0.0 }, l, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        }
+                        battery_icon(dc, &ink, &faint, x + sw - (ICON_PAD + 13.0) * s, cy, s, power.unwrap_or(Power { percent: 0, charging: false }))?
+                    }
                     Slot::Search => {
                         let r = 4.8 * s;
                         let (x, y) = (cx - 1.3 * s, cy - 1.3 * s);
@@ -654,7 +752,7 @@ impl Bar {
                     Row::item("System Settings…", cmd::SETTINGS),
                     Row::item("Microsoft Store…", cmd::STORE),
                     Row::Line,
-                    Row::item("Dock & Menu Bar Settings…", cmd::DOCK_SETTINGS),
+                    Row::item("TIDE Settings…", cmd::TIDE_SETTINGS),
                     Row::item(taskbar, cmd::TASKBAR),
                     Row::Line,
                     Row::item("Force Quit…", cmd::FORCE_QUIT),
@@ -916,7 +1014,7 @@ fn on_pick(p: Pick) {
         cmd::BATTERY => crate::launch("ms-settings:batterysaver".into()),
         cmd::WIFI => crate::launch("ms-settings:network".into()),
         cmd::FORCE_QUIT => crate::launch("taskmgr.exe".into()),
-        cmd::DOCK_SETTINGS => dockwin::settings(),
+        cmd::TIDE_SETTINGS => crate::settings::open(crate::settings::GENERAL),
         cmd::TASKBAR => dockwin::set_taskbar(!crate::taskbar::wanted()),
         cmd::SLEEP => power::sleep(),
         cmd::LOCK => power::lock(),
@@ -928,8 +1026,7 @@ fn on_pick(p: Pick) {
         x if x == cmd::LOG_OUT + cmd::SURE => power::end(power::End::LogOut),
         cmd::HIDE => dockwin::hide_windows(&f.wins),
         cmd::HIDE_OTHERS => {
-            let others: Vec<HWND> = tasks::windows().into_iter().map(|w| w.hwnd).filter(|w| !f.wins.contains(w)).collect();
-            dockwin::hide_windows(&others);
+            dockwin::hide_windows(&dockwin::other_windows(&f.wins));
         }
         cmd::SHOW_ALL => tasks::show_all(&f.wins),
         cmd::QUIT => tasks::quit(&f.wins),
@@ -981,8 +1078,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_BAR_NEWS => {
-            if wparam.0 == ABN_POSCHANGED {
-                with(|b| b.place());
+            if wparam.0 == ABN_POSCHANGED && with(|b| b.stage.is_none()).unwrap_or(false) {
+                ask_for_room(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_BAR_ROOM => {
+            let room = ROOM.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(r) = room {
+                with(|b| b.stand_at(r));
                 under_float(hwnd);
             }
             LRESULT(0)
@@ -1018,12 +1122,19 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_TIMER => {
-            next_minute(hwnd);
+            next_tick(hwnd);
+            let minute = !prefs::get().seconds || GetLocalTime().wSecond == 0;
             with(|b| {
-                b.look_at_system();
+                if minute {
+                    b.look_at_system();
+                } else {
+                    b.clock = clock(&prefs::get());
+                }
                 b.paint();
             });
-            under_float(hwnd);
+            if minute {
+                under_float(hwnd);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {

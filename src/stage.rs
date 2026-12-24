@@ -21,6 +21,7 @@ pub struct Stage {
     pub width: u32,
     pub height: u32,
     pub origin: (i32, i32),
+    pub light: bool,
 }
 
 fn color(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -158,7 +159,7 @@ impl Stage {
             DeleteDC(memory);
             ReleaseDC(None, screen);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            Ok(Stage { hwnd, pixels, width, height, origin: (area.left, area.top) })
+            Ok(Stage { hwnd, pixels, width, height, origin: (area.left, area.top), light })
         }
     }
 }

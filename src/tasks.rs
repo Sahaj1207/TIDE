@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM,
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::Com::CLSIDFromString;
+use windows::Win32::System::Com::{CLSIDFromString, CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -28,6 +28,8 @@ const AUMID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_
 const LINK_TARGET: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2 };
 
 pub const EXPLORER_APP: &str = "Microsoft.Windows.Explorer";
+/// TIDE's Settings window: its class, and its app's id in the Dock.
+pub const OWN_SETTINGS: &str = "TIDE.Settings";
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 /// An app kept in the Dock.
@@ -51,11 +53,22 @@ impl Pin {
         }
     }
 
+    /// TIDE's own Settings, which it opens itself.
+    pub fn is_own(&self) -> bool {
+        self.app.as_deref() == Some(OWN_SETTINGS)
+    }
+
     pub fn open_target(&self) -> Option<String> {
+        if self.is_own() {
+            return None;
+        }
         self.app.as_ref().map(|a| format!("shell:AppsFolder\\{a}")).or_else(|| self.path.clone())
     }
 
     pub fn icon(&self) -> Option<Icon> {
+        if self.is_own() {
+            return Some(Icon::Own);
+        }
         self.app.as_ref().map(|a| Icon::App(a.clone())).or_else(|| self.path.as_ref().map(|p| Icon::File(p.clone())))
     }
 
@@ -94,7 +107,8 @@ impl Win {
         }
     }
 
-    pub fn belongs_to(&self, pin: &Pin) -> bool {
+    /// `program`: the pin's (`Pin::program`), worked out once for all.
+    pub fn belongs_to(&self, pin: &Pin, program: Option<&str>) -> bool {
         if let (Some(a), Some(b)) = (&self.aumid, &pin.app) {
             if a.eq_ignore_ascii_case(b) {
                 return true;
@@ -105,7 +119,7 @@ impl Win {
         if self.aumid.is_some() && pin.app.as_deref().map(|a| a.contains('!') || !looks_like_path(a)).unwrap_or(false) {
             return false;
         }
-        matches!((&self.exe, pin.program()), (Some(e), Some(p)) if *e == p)
+        self.exe.is_some() && self.exe.as_deref() == program
     }
 }
 
@@ -210,6 +224,10 @@ pub fn windows() -> Vec<Win> {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid == me {
+            // Of TIDE's own windows only Settings is an app's.
+            if class_name(hwnd) == OWN_SETTINGS {
+                out.push(Win { hwnd, aumid: Some(OWN_SETTINGS.to_string()), exe: None });
+            }
             continue;
         }
         let (exe, package_id) = facts.entry(pid).or_insert_with(|| process_facts(pid)).clone();
@@ -224,6 +242,91 @@ pub fn windows() -> Vec<Win> {
         out.push(Win { hwnd, aumid, exe });
     }
     out
+}
+
+/// What's open: the windows, and a name and icon for each app by its group.
+#[derive(Clone, Default)]
+pub struct Seen {
+    pub wins: Vec<Win>,
+    pub names: HashMap<String, Pin>,
+}
+
+impl Seen {
+    /// Look now. `known`: apps named before.
+    pub fn look(items: &[Item], known: &HashMap<String, Pin>) -> Seen {
+        let wins = windows();
+        let mut names = HashMap::new();
+        for w in &wins {
+            let g = w.group();
+            if !names.contains_key(&g) {
+                let pin = known.get(&g).cloned().unwrap_or_else(|| describe(w, items));
+                names.insert(g, pin);
+            }
+        }
+        Seen { wins, names }
+    }
+
+    /// The name and icon of `w`'s app.
+    pub fn describe(&self, w: &Win) -> Pin {
+        self.names.get(&w.group()).cloned().unwrap_or_else(|| describe(w, &[]))
+    }
+}
+
+enum Ask {
+    Look,
+    /// Start's apps, to name open ones by.
+    Items(Vec<Item>),
+}
+
+/// Looks at what's open on a thread of its own: it asks every window and
+/// program about itself, and on a busy PC they can take a quarter of a
+/// second to answer.
+pub struct Looker(std::sync::mpsc::Sender<Ask>);
+
+impl Looker {
+    /// `message` comes to `hwnd` with a `Box<Seen>` in its lparam.
+    pub fn start(hwnd: HWND, message: u32) -> Looker {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let to = hwnd.0;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut items = Vec::new();
+            let mut known = HashMap::new();
+            while let Ok(first) = asked.recv() {
+                // However often it's asked meanwhile, one look will do.
+                for ask in std::iter::once(first).chain(asked.try_iter()) {
+                    if let Ask::Items(i) = ask {
+                        items = i;
+                        known.clear();
+                    }
+                }
+                let t = std::time::Instant::now();
+                let seen = Seen::look(&items, &known);
+                known = seen.names.clone();
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                if ms > 30.0 {
+                    crate::info!("dock: {} windows took {ms:.0} ms to look at, off the drawing thread", seen.wins.len());
+                }
+                let seen = Box::into_raw(Box::new(seen));
+                unsafe {
+                    if !PostMessageW(HWND(to), message, WPARAM(0), LPARAM(seen as isize)).as_bool() {
+                        drop(Box::from_raw(seen));
+                    }
+                }
+            }
+        });
+        Looker(ask)
+    }
+
+    pub fn look(&self) {
+        let _ = self.0.send(Ask::Look);
+    }
+
+    pub fn items(&self, items: &[Item]) {
+        let _ = self.0.send(Ask::Items(items.to_vec()));
+    }
 }
 
 /// Bring an app forward, as clicking its icon in a Mac's Dock does: all its
@@ -265,7 +368,7 @@ pub fn front() -> Front {
         let w = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        if w.0 == 0 || pid == GetCurrentProcessId() {
+        if w.0 == 0 || pid == GetCurrentProcessId() && class_name(w) != OWN_SETTINGS {
             return Front::Other;
         }
         match class_name(w).as_str() {
@@ -319,11 +422,22 @@ pub fn minimize(wins: &[HWND]) {
 
 /// Fill the screen, or go back to the size before (a Mac's Zoom).
 pub fn zoom(hwnd: HWND) {
+    if !has(hwnd, WS_MAXIMIZEBOX) {
+        return;
+    }
     unsafe { ShowWindowAsync(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }) };
+}
+
+/// Windows of one size only can't be zoomed or put on a half.
+fn has(hwnd: HWND, style: WINDOW_STYLE) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & style.0 != 0 }
 }
 
 /// Fill the left or right half of its display.
 pub fn half(hwnd: HWND, right: bool) {
+    if !has(hwnd, WS_THICKFRAME) {
+        return;
+    }
     unsafe {
         if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             ShowWindow(hwnd, SW_RESTORE);
@@ -487,7 +601,10 @@ pub fn first_pins(items: &[Item]) -> Vec<Pin> {
 
 /// The name and icon of an open app that isn't kept: from Start's apps
 /// where it's one of them, else from its program.
-pub fn describe(win: &Win, items: &[Item]) -> Pin {
+fn describe(win: &Win, items: &[Item]) -> Pin {
+    if win.aumid.as_deref() == Some(OWN_SETTINGS) {
+        return Pin { name: "TIDE Settings".into(), app: win.aumid.clone(), path: None, program: None };
+    }
     let item = items.iter().filter(|i| i.kind == Kind::App).find(|i| {
         win.aumid.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&i.target))
             || (win.aumid.is_none() && win.exe.as_deref().is_some_and(|e| i.program.as_deref().map(|p| p.to_lowercase()).or_else(|| id_to_path(&i.target).map(|p| p.to_lowercase())).as_deref() == Some(e)))
@@ -528,15 +645,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_is_an_app_in_the_dock() {
+        let w = win(Some(OWN_SETTINGS), None);
+        let p = describe(&w, &[]);
+        assert!(p.is_own() && p.icon() == Some(Icon::Own));
+        assert!(w.belongs_to(&p, p.program().as_deref()));
+        // Nothing for Windows to open or show: TIDE does it.
+        assert!(p.open_target().is_none() && p.file().is_none() && p.program().is_none());
+        assert!(!win(None, Some("c:\\a\\b.exe")).belongs_to(&p, None));
+    }
+
+    #[test]
     fn windows_find_their_app() {
         let code = pin(Some("{6D809377-6AF0-444B-8957-A3773F02200E}\\Microsoft VS Code\\Code.exe"), Some("C:\\Program Files\\Microsoft VS Code\\Code.exe"));
-        assert!(win(None, Some("c:\\program files\\microsoft vs code\\code.exe")).belongs_to(&code));
+        assert!(win(None, Some("c:\\program files\\microsoft vs code\\code.exe")).belongs_to(&code, code.program().as_deref()));
         let calc = pin(Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
-        assert!(win(Some("microsoft.windowscalculator_8wekyb3d8bbwe!app"), Some("c:\\x\\calculatorapp.exe")).belongs_to(&calc));
+        assert!(win(Some("microsoft.windowscalculator_8wekyb3d8bbwe!app"), Some("c:\\x\\calculatorapp.exe")).belongs_to(&calc, calc.program().as_deref()));
         // A web app has its own id: it isn't the browser.
         let chrome = pin(Some("Chrome"), Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"));
-        assert!(!win(Some("Chrome._crx_abc"), Some("c:\\program files\\google\\chrome\\application\\chrome.exe")).belongs_to(&chrome));
-        assert!(win(None, Some("c:\\program files\\google\\chrome\\application\\chrome.exe")).belongs_to(&chrome));
+        assert!(!win(Some("Chrome._crx_abc"), Some("c:\\program files\\google\\chrome\\application\\chrome.exe")).belongs_to(&chrome, chrome.program().as_deref()));
+        assert!(win(None, Some("c:\\program files\\google\\chrome\\application\\chrome.exe")).belongs_to(&chrome, chrome.program().as_deref()));
     }
 
     #[test]

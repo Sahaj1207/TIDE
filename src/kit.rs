@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 
@@ -21,6 +22,49 @@ pub struct Kit {
     pub graphics: CompositionGraphicsDevice,
     pub dwrite: IDWriteFactory,
     pub device: ID3D11Device,
+}
+
+/// The shape of a soft shadow under a rounded rect.
+///
+/// The whole shape, drawn small: it's blurred anyway. (A stretched corner
+/// piece is blurred before it's stretched, and the wider the blur, the
+/// narrower the shadow came out: a smudge in the middle.)
+pub struct ShadowShape {
+    /// px it was drawn for: width, height, corner radius.
+    drawn: (f32, f32, f32),
+}
+
+impl ShadowShape {
+    pub fn new() -> ShadowShape {
+        ShadowShape { drawn: (0.0, 0.0, 0.0) }
+    }
+
+    /// Drawn for `drawn`, does it still do for `now`? It stretches along,
+    /// and under the blur a corner may be a little off its round.
+    fn does(drawn: (f32, f32, f32), now: (f32, f32, f32)) -> bool {
+        let near = |a: f32, b: f32| a > 0.0 && (b / a - 1.0).abs() < 0.12;
+        near(drawn.0, now.0) && near(drawn.1, now.1) && (drawn.2 - now.2).abs() < 1.0
+    }
+
+    /// `shadow` falls from a rounded rect `w` x `h` px.
+    pub fn fit(&mut self, c: &Compositor, g: &CompositionGraphicsDevice, shadow: &DropShadow, w: f32, h: f32, r: f32) -> Result<()> {
+        if w < 1.0 || h < 1.0 || ShadowShape::does(self.drawn, (w, h, r)) {
+            return Ok(());
+        }
+        const K: f32 = 0.25;
+        let (sw, sh) = ((w * K).ceil(), (h * K).ceil());
+        let shape = g.CreateDrawingSurface(Size { Width: sw, Height: sh }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+        paint(&shape, |dc| unsafe {
+            let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: sw, bottom: sh }, radiusX: r * sw / w, radiusY: r * sh / h }, &black);
+            Ok(())
+        })?;
+        let mask = c.CreateSurfaceBrushWithSurface(&shape)?;
+        mask.SetStretch(CompositionStretch::Fill)?;
+        shadow.SetMask(&mask)?;
+        self.drawn = (w, h, r);
+        Ok(())
+    }
 }
 
 impl Kit {
@@ -54,26 +98,13 @@ impl Kit {
         Ok(b)
     }
 
-    /// A rounded rect in black that stretches to any size, its corners
-    /// (radius `r` px) kept: a shadow's shape.
-    pub fn rounded_mask(&self, r: f32) -> Result<CompositionNineGridBrush> {
-        let side = 2.0 * r.ceil() + 2.0;
-        let mask = self.surface(side, side)?;
-        paint(&mask, |dc| unsafe {
-            let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
-            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom: side }, radiusX: r, radiusY: r }, &black);
-            Ok(())
-        })?;
-        let source = self.compositor.CreateSurfaceBrushWithSurface(&mask)?;
-        let grid = self.compositor.CreateNineGridBrush()?;
-        grid.SetSource(&source)?;
-        grid.SetInsets(r.ceil() + 1.0)?;
-        Ok(grid)
+    pub fn format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+        self.format_in(windows::core::w!("Segoe UI Variable Text"), size, weight)
     }
 
-    pub fn format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+    pub fn format_in(&self, family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         unsafe {
-            let f = self.dwrite.CreateTextFormat(windows::core::w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(EMPTY.as_ptr()))?;
+            let f = self.dwrite.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(EMPTY.as_ptr()))?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             // Too long: an ellipsis at the end.
@@ -81,6 +112,33 @@ impl Kit {
                 let _ = f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots);
             }
             Ok(f)
+        }
+    }
+
+    /// What `f` draws on a transparent picture `w` x `h` px: premultiplied
+    /// BGRA.
+    pub fn pixels(&self, w: u32, h: u32, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<Vec<u8>> {
+        unsafe {
+            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dc = factory.CreateDevice(&self.device.cast::<IDXGIDevice>()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+            let bitmap = |options| dc.CreateBitmap2(D2D_SIZE_U { width: w, height: h }, None, 0, &D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, ..Default::default() });
+            let target = bitmap(D2D1_BITMAP_OPTIONS_TARGET)?;
+            dc.SetTarget(&target);
+            dc.BeginDraw();
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let drawn = f(&dc);
+            dc.EndDraw(None, None)?;
+            drawn?;
+            let read = bitmap(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
+            read.CopyFromBitmap(None, &target, None)?;
+            let map = read.Map(D2D1_MAP_OPTIONS_READ)?;
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                out.extend_from_slice(std::slice::from_raw_parts(map.bits.add((y * map.pitch) as usize), (w * 4) as usize));
+            }
+            let _ = read.Unmap();
+            Ok(out)
         }
     }
 
@@ -138,9 +196,81 @@ pub fn ease_in_out(t: f32) -> f32 {
     bez(0.0, 1.0, (lo + hi) / 2.0)
 }
 
+/// TIDE Settings' own icon, filling `size` px: a gear on a grey tile, as on
+/// a Mac.
+pub fn settings_icon(dc: &ID2D1DeviceContext, size: f32) -> Result<()> {
+    unsafe {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.64, 0.65, 0.68, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.36, 0.37, 0.40, 1.0) }];
+        let stops = dc.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F::default(), endPoint: D2D_POINT_2F { x: 0.0, y: size } };
+        let fill = dc.CreateLinearGradientBrush(&line, None, &stops)?;
+        let r = size * 0.225;
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: size, bottom: size }, radiusX: r, radiusY: r }, &fill);
+        let ink = dc.CreateSolidColorBrush(&rgba(0.97, 0.97, 0.98, 1.0), None)?;
+        gear(dc, &ink, size / 2.0, size / 2.0, size * 0.34);
+        Ok(())
+    }
+}
+
+/// A gear of radius `r` around (x, y): teeth, a ring and three spokes.
+pub fn gear(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, x: f32, y: f32, r: f32) {
+    unsafe {
+        let mut was = Matrix3x2::default();
+        dc.GetTransform(&mut was);
+        const TEETH: usize = 10;
+        for i in 0..TEETH {
+            dc.SetTransform(&(turned(i as f32 / TEETH as f32, x, y) * was));
+            let tooth = D2D_RECT_F { left: x - r * 0.135, top: y - r, right: x + r * 0.135, bottom: y - r * 0.66 };
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tooth, radiusX: r * 0.06, radiusY: r * 0.06 }, ink);
+        }
+        for i in 0..3 {
+            dc.SetTransform(&(turned(i as f32 / 3.0, x, y) * was));
+            dc.FillRectangle(&D2D_RECT_F { left: x - r * 0.085, top: y - r * 0.66, right: x + r * 0.085, bottom: y }, ink);
+        }
+        dc.SetTransform(&was);
+        dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r * 0.69, radiusY: r * 0.69 }, ink, r * 0.2, None);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r * 0.17, radiusY: r * 0.17 }, ink);
+    }
+}
+
+/// Turned by part `t` of a whole turn around (x, y).
+fn turned(t: f32, x: f32, y: f32) -> Matrix3x2 {
+    let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();
+    Matrix3x2 { M11: cos, M12: sin, M21: -sin, M22: cos, M31: x - x * cos + y * sin, M32: y - x * sin - y * cos }
+}
+
+/// Draw to target/pictures/`name`.bmp: for looking at what `paint` would
+/// put on the screen without a screen.
+#[cfg(test)]
+pub fn save_picture(kit: &Kit, w: u32, h: u32, name: &str, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
+    let pixels = kit.pixels(w, h, f)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    for v in [54 + pixels.len() as u32, 0, 54, 40, w, (-(h as i32)) as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&[1, 0, 32, 0]);
+    for v in [0, pixels.len() as u32, 3780, 3780, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&pixels);
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pictures");
+    let _ = std::fs::create_dir_all(&folder);
+    std::fs::write(folder.join(format!("{name}.bmp")), out).map_err(|_| windows::core::Error::from_win32())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ease_in_out;
+    use super::{ease_in_out, ShadowShape};
+
+    #[test]
+    fn a_shadow_is_drawn_again_only_when_its_shape_changed() {
+        let does = ShadowShape::does;
+        assert!(!does((0.0, 0.0, 0.0), (700.0, 60.0, 30.0)), "nothing drawn yet");
+        assert!(does((700.0, 60.0, 30.0), (720.0, 60.0, 30.0)), "a little wider");
+        assert!(!does((700.0, 60.0, 14.0), (700.0, 400.0, 14.0)), "much taller");
+        assert!(!does((700.0, 60.0, 30.0), (700.0, 60.0, 14.0)), "other corners");
+    }
 
     #[test]
     fn eases_in_and_out() {

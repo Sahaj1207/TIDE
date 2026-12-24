@@ -15,30 +15,26 @@
 //! sharing. It needs Windows to capture without the yellow border; where it
 //! won't, the island keeps the system blur.
 //!
-//! Capture runs only while the glass is showing. A frame arrives whenever the
-//! screen changes; only the area around the island is copied and redrawn.
+//! The capture itself (screen.rs) is shared by all of TIDE's glass and runs
+//! only while some is showing. Only the area around the glass is copied and
+//! redrawn.
 
+use crate::screen;
 use std::sync::atomic::{AtomicU8, Ordering};
 use windows::core::{s, ComInterface, PCSTR};
 use windows::Foundation::Numerics::Vector2;
-use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem,
-    GraphicsCaptureSession,
-};
-use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureSession};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Composition::ICompositorInterop;
-use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
-use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use windows::UI::Composition::{CompositionBrush, CompositionStretch, Compositor};
 
 const SHADER: &str = include_str!("lens.hlsl");
@@ -200,41 +196,10 @@ fn mip_texture(device: &ID3D11Device, width: u32, height: u32) -> windows::core:
     }
 }
 
-struct Capture {
-    /// None for a still picture (`show_still`), used by TIDE's test stage.
-    _session: Option<GraphicsCaptureSession>,
-    pool: Option<Direct3D11CaptureFramePool>,
-    /// The part of the screen the glass reads: only the strip around the
-    /// window (plus the lens's reach), not the whole monitor.
-    strip: Option<Strip>,
-    size: (u32, u32),
-    /// Monitor top-left on the desktop.
-    origin: (i32, i32),
-    monitor: HMONITOR,
-    /// The newest frame, kept open so a moved island can copy its new area
-    /// (the pool has two buffers: this one and the next).
-    held: Option<Direct3D11CaptureFrame>,
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Some(frame) = self.held.take() {
-            let _ = frame.Close();
-        }
-        if let Some(pool) = &self.pool {
-            let _ = pool.Close();
-        }
-        if let Some(session) = &self._session {
-            let _ = session.Close();
-        }
-    }
-}
-
 /// The renderer. Lives on the backdrop thread, with the composition objects.
 pub struct Lens {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    dxgi: IDXGIDevice,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -242,62 +207,22 @@ pub struct Lens {
     swapchain: IDXGISwapChain1,
     size: (u32, u32),
     surface: windows::UI::Composition::ICompositionSurface,
-    capture: Option<Capture>,
-    /// The monitor's capture item, kept: making one takes Windows 60-100 ms.
-    items: std::cell::RefCell<Vec<(isize, GraphicsCaptureItem)>>,
-    /// Told (with `message`) when a new frame arrives.
-    notify: HWND,
-    message: u32,
-    /// Whether the texture holds anything yet.
+    /// Its number among the glass that shares the screen's capture.
+    id: u32,
+    /// The part of the screen the glass reads: only the strip around the
+    /// window (plus the lens's reach), not the whole display.
+    strip: Option<Strip>,
+    /// Which frame the strip was copied from, and which part of it.
+    copied: Option<(u64, [u32; 4])>,
+    /// The captured display's top left on the desktop.
+    origin: (i32, i32),
+    /// The strip is a still picture (`show_still`): TIDE's test stage.
+    still: bool,
+    /// Whether the strip holds anything yet.
     primed: bool,
     /// The most the window grows to (px): the screen under all of it is
     /// kept, so moving glass never runs past what was copied.
     cover: (i32, i32),
-    /// Only screen changes inside this (desktop px) count; None: all do.
-    watch: Option<RECT>,
-    /// The glass's own window (desktop px): its redraws aren't changes.
-    own: Option<RECT>,
-}
-
-/// Whether any part of the screen that changed in `frame` (Windows 11
-/// 24H2 says which) falls inside `area`, in the frame's own pixels. None
-/// where Windows can't say.
-/// Changes wholly inside `own` are the glass's own window being redrawn
-/// (Windows reports them though the window is left out of the capture).
-fn changed_inside(frame: &Direct3D11CaptureFrame, area: RECT, own: Option<RECT>) -> Option<bool> {
-    use windows::core::{IUnknown, Interface, GUID, HRESULT};
-    use windows::Foundation::Collections::IVectorView;
-    use windows::Graphics::RectInt32;
-    // IDirect3D11CaptureFrame2 (windows.graphics.capture.h): its first
-    // method, after IUnknown's three and IInspectable's three, is
-    // get_DirtyRegions.
-    const FRAME2: GUID = GUID::from_u128(0x37869cfa_2b48_5ebf_9afb_dffd805defdb);
-    unsafe {
-        let unknown: IUnknown = frame.cast().ok()?;
-        let mut raw = std::ptr::null();
-        unknown.query(&FRAME2, &mut raw).ok().ok()?;
-        let frame2 = IUnknown::from_raw(raw as *mut _);
-        let vtable = *(raw as *const *const usize);
-        let get: unsafe extern "system" fn(*const std::ffi::c_void, *mut *mut std::ffi::c_void) -> HRESULT = std::mem::transmute(*vtable.add(6));
-        let mut list = std::ptr::null_mut();
-        get(raw, &mut list).ok().ok()?;
-        drop(frame2);
-        if list.is_null() {
-            return None;
-        }
-        let regions = IVectorView::<RectInt32>::from_raw(list);
-        let n = regions.Size().ok()?;
-        for i in 0..n {
-            let r = regions.GetAt(i).ok()?;
-            if r.X < area.right && r.X + r.Width > area.left && r.Y < area.bottom && r.Y + r.Height > area.top {
-                let mine = own.is_some_and(|o| r.X >= o.left && r.Y >= o.top && r.X + r.Width <= o.right && r.Y + r.Height <= o.bottom);
-                if !mine {
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
-    }
 }
 
 impl Lens {
@@ -342,13 +267,12 @@ impl Lens {
                 None,
                 Some(&mut constants),
             )?;
-            let dxgi: IDXGIDevice = device.cast()?;
             let swapchain = swapchain(&device, 8, 8)?;
             let surface = compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&swapchain)?;
+            let id = screen::join(&device, notify, message)?;
             Ok(Lens {
                 device,
                 context,
-                dxgi,
                 vs: vs.unwrap(),
                 ps: ps.unwrap(),
                 sampler: sampler.unwrap(),
@@ -356,14 +280,13 @@ impl Lens {
                 swapchain,
                 size: (8, 8),
                 surface,
-                capture: None,
-                items: Default::default(),
-                notify,
-                message,
+                id,
+                strip: None,
+                copied: None,
+                origin: (0, 0),
+                still: false,
                 primed: false,
                 cover: (0, 0),
-                watch: None,
-                own: None,
             })
         }
     }
@@ -387,115 +310,49 @@ impl Lens {
     /// Redraw only for screen changes inside `area` (desktop px): for
     /// glass that sits still, like the Dock.
     pub fn watch(&mut self, area: Option<RECT>) {
-        self.watch = area;
-    }
-
-    /// Draw from the next frame whatever changed (the glass moved).
-    pub fn invalidate(&mut self) {
-        if self.capture.as_ref().is_some_and(|c| c.pool.is_some()) {
-            self.primed = false;
-        }
-    }
-
-    /// The screen is being captured now.
-    pub fn capturing(&self) -> bool {
-        self.capture.is_some()
+        screen::watch(self.id, area);
     }
 
     /// Where the glass's own window draws (desktop px).
     pub fn own(&mut self, area: Option<RECT>) {
-        self.own = area;
+        screen::own(self.id, area);
+    }
+
+    /// The screen is being captured for it now, or about to be.
+    pub fn capturing(&self) -> bool {
+        self.still || screen::wanted(self.id)
     }
 
     /// Running and drawn at least once, so the brush shows the glass.
     pub fn ready(&self) -> bool {
-        self.capture.is_some() && self.primed
+        self.primed && self.capturing()
     }
 
-    /// Capture `monitor`, if not already. False if it can't.
+    /// Show `monitor` from now on. It never waits: `message` comes when
+    /// there's a frame, unless one's here already (`take_frame` says).
+    /// False if it can't.
     pub fn start(&mut self, monitor: HMONITOR) -> bool {
-        if self.capture.as_ref().is_some_and(|c| c.monitor == monitor) {
-            return true;
-        }
-        self.stop();
-        match self.start_capture(monitor) {
-            Ok(capture) => {
-                self.capture = Some(capture);
-                self.primed = false;
-                true
-            }
-            Err(e) => {
-                give_up(&format!("capture failed to start: {}", e.message()));
-                false
-            }
-        }
+        self.still = false;
+        screen::want(self.id, monitor)
     }
 
     pub fn stop(&mut self) {
-        self.capture = None;
+        self.still = false;
         self.primed = false;
-    }
-
-    /// The capture item for `monitor`, made once.
-    fn item(&self, monitor: HMONITOR) -> windows::core::Result<GraphicsCaptureItem> {
-        if let Some((_, item)) = self.items.borrow().iter().find(|(m, _)| *m == monitor.0) {
-            return Ok(item.clone());
-        }
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
-        self.items.borrow_mut().push((monitor.0, item.clone()));
-        Ok(item)
+        self.copied = None;
+        screen::rest(self.id);
     }
 
     /// Make the capture item for `monitor` ahead of time.
     pub fn prepare(&self, monitor: HMONITOR) {
-        let _ = self.item(monitor);
+        screen::prepare(monitor);
     }
 
-    /// Displays changed: items for the old layout are stale.
+    /// Displays changed: captures of the old layout are stale.
     pub fn forget_monitors(&mut self) {
-        self.stop();
-        self.items.borrow_mut().clear();
-    }
-
-    fn start_capture(&self, monitor: HMONITOR) -> windows::core::Result<Capture> {
-        unsafe {
-            let t = std::time::Instant::now();
-            let ms = |t: &std::time::Instant| t.elapsed().as_secs_f32() * 1000.0;
-            let item = self.item(monitor)?;
-            let a = ms(&t);
-            let size = item.Size()?;
-            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&self.dxgi)?.cast()?;
-            // One buffer: each frame is copied (only the strip) and let go at
-            // once, so Windows always has a buffer to write the next into.
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)?;
-            let b = ms(&t);
-            let (notify, message) = (self.notify.0, self.message);
-            pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-                let _ = PostMessageW(HWND(notify), message, WPARAM(0), LPARAM(0));
-                Ok(())
-            }))?;
-            let session = pool.CreateCaptureSession(&item)?;
-            let _ = session.SetIsCursorCaptureEnabled(false);
-            // Never a yellow border around the screen: if Windows insists,
-            // the island keeps the system blur.
-            session.SetIsBorderRequired(false)?;
-            let c = ms(&t);
-            session.StartCapture()?;
-            let d = ms(&t);
-            crate::log::write("INFO", &format!("capture start: item {a:.1}, pool {b:.1}, session {c:.1}, start {d:.1} ms"));
-            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            GetMonitorInfoW(monitor, &mut info);
-            Ok(Capture {
-                _session: Some(session),
-                pool: Some(pool),
-                strip: None,
-                size: (size.Width as u32, size.Height as u32),
-                origin: (info.rcMonitor.left, info.rcMonitor.top),
-                monitor,
-                held: None,
-            })
-        }
+        self.primed = false;
+        self.copied = None;
+        screen::forget();
     }
 
     /// Show the glass over a still picture instead of the screen: BGRA
@@ -508,110 +365,81 @@ impl Lens {
             let (texture, view) = mip_texture(&self.device, width, height)?;
             self.context.UpdateSubresource(&texture, 0, None, pixels.as_ptr() as *const _, width * 4, 0);
             self.context.GenerateMips(&view);
-            self.capture = Some(Capture {
-                _session: None,
-                pool: None,
-                strip: Some(Strip { texture, view, at: (0, 0), size: (width, height) }),
-                size: (width, height),
-                origin,
-                monitor: HMONITOR(0),
-                held: None,
-            });
-            self.primed = true;
+            self.strip = Some(Strip { texture, view, at: (0, 0), size: (width, height) });
         }
+        self.origin = origin;
+        self.still = true;
+        self.primed = true;
         Ok(())
     }
 
-    /// A frame arrived: keep the newest. True if there was one.
+    /// Is there anything new behind the glass to draw?
     pub fn take_frame(&mut self) -> bool {
-        let Some(capture) = self.capture.as_mut() else { return false };
-        let Some(pool) = capture.pool.as_ref() else { return false };
-        let mut latest = None;
-        // Anything changed behind the glass (or no way to tell)?
-        let (x, y) = capture.origin;
-        let local = |w: RECT| RECT { left: w.left - x, top: w.top - y, right: w.right - x, bottom: w.bottom - y };
-        let area = self.watch.map(local);
-        let own = self.own.map(local);
-        let mut changed = area.is_none() || !self.primed;
-        while let Ok(frame) = pool.TryGetNextFrame() {
-            if !changed {
-                changed = area.and_then(|a| changed_inside(&frame, a, own)).unwrap_or(true);
-            }
-            if let Some(old) = latest.replace(frame) {
-                let _ = old.Close();
-            }
-        }
-        let Some(frame) = latest else { return false };
-        if !changed {
-            let _ = frame.Close();
-            return false;
-        }
-        if let Some(old) = capture.held.replace(frame) {
-            let _ = old.Close();
-        }
-        true
+        screen::take(self.id)
     }
 
-    /// Copy the part of the held frame under `window` (desktop px, plus the
-    /// lens's reach) into the texture the shader reads.
+    /// Copy the part of the newest frame under `window` (desktop px, plus
+    /// the lens's reach) into the texture the shader reads, unless it's
+    /// there already.
     fn copy(&mut self, window: RECT, reach: i32) {
-        let device = self.device.clone();
-        let cover = self.cover;
-        let Some(capture) = self.capture.as_mut() else { return };
-        if capture.pool.is_none() {
-            // A still picture: already in the texture.
+        if self.still {
             return;
         }
-        let Some(frame) = capture.held.as_ref() else { return };
-        let _ = (|| -> windows::core::Result<()> {
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let (id, cover, had) = (self.id, self.cover, self.copied);
+        let (device, context, strip) = (&self.device, &self.context, &mut self.strip);
+        let copied = screen::see(id, |v| -> windows::core::Result<Option<(u64, [u32; 4])>> {
+            let (w, h) = (v.size.0 as i32, v.size.1 as i32);
+            let (x, y) = v.origin;
+            let window = RECT { right: window.right.max(window.left + cover.0), bottom: window.bottom.max(window.top + cover.1), ..window };
+            let part = [
+                (window.left - x - reach).clamp(0, w) as u32,
+                (window.top - y - reach).clamp(0, h) as u32,
+                (window.right - x + reach).clamp(0, w) as u32,
+                (window.bottom - y + reach).clamp(0, h) as u32,
+            ];
+            if had == Some((v.count, part)) || part[2] <= part[0] || part[3] <= part[1] {
+                return Ok(had);
+            }
+            let access: IDirect3DDxgiInterfaceAccess = v.frame.Surface()?.cast()?;
             let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { source.GetDesc(&mut desc) };
-            if (desc.Width, desc.Height) != capture.size {
-                // The display changed size: start over on the next apply.
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            if (desc.Width, desc.Height) != v.size {
+                // The display changed size: Windows says so soon after.
+                return Ok(had);
             }
-            let (w, h) = (capture.size.0 as i32, capture.size.1 as i32);
-            let (x, y) = capture.origin;
-            let window = RECT { right: window.right.max(window.left + cover.0), bottom: window.bottom.max(window.top + cover.1), ..window };
-            let region = D3D11_BOX {
-                left: (window.left - x - reach).clamp(0, w) as u32,
-                top: (window.top - y - reach).clamp(0, h) as u32,
-                right: (window.right - x + reach).clamp(0, w) as u32,
-                bottom: (window.bottom - y + reach).clamp(0, h) as u32,
-                front: 0,
-                back: 1,
-            };
-            if region.right > region.left && region.bottom > region.top {
-                let size = (region.right - region.left, region.bottom - region.top);
-                if capture.strip.as_ref().map(|s| s.size) != Some(size) {
-                    let (texture, view) = mip_texture(&device, size.0, size.1)?;
-                    capture.strip = Some(Strip { texture, view, at: (0, 0), size });
-                }
-                let strip = capture.strip.as_mut().unwrap();
-                strip.at = (region.left, region.top);
+            let size = (part[2] - part[0], part[3] - part[1]);
+            if strip.as_ref().map(|s| s.size) != Some(size) {
+                let (texture, view) = mip_texture(device, size.0, size.1)?;
+                *strip = Some(Strip { texture, view, at: (0, 0), size });
+            }
+            if let Some(s) = strip.as_mut() {
+                s.at = (part[0], part[1]);
+                let region = D3D11_BOX { left: part[0], top: part[1], right: part[2], bottom: part[3], front: 0, back: 1 };
                 unsafe {
-                    self.context.CopySubresourceRegion(&strip.texture, 0, 0, 0, 0, &source, 0, Some(&region));
-                    self.context.GenerateMips(&strip.view);
+                    context.CopySubresourceRegion(&s.texture, 0, 0, 0, 0, &source, 0, Some(&region));
+                    context.GenerateMips(&s.view);
                 }
             }
-            Ok(())
-        })()
-        .map(|_| self.primed = true)
-        .map_err(|_| self.capture = None);
-        // TIDE's window doesn't move while shown: release the frame now.
-        if let Some(c) = self.capture.as_mut() {
-            if let Some(frame) = c.held.take() {
-                let _ = frame.Close();
+            Ok(Some((v.count, part)))
+        });
+        match copied {
+            Some(Ok(done)) => {
+                self.copied = done;
+                self.primed = self.primed || done.is_some();
+                if let Some(o) = screen::see(id, |v| v.origin) {
+                    self.origin = o;
+                }
             }
+            Some(Err(e)) => crate::elog!("[LENS] copy failed: {}", e.message()),
+            None => {}
         }
     }
 
     /// Draw the glass for `shapes` in the island window at `window` (desktop
     /// px), light turned `light` degrees from rest, at `scale` px per logical px.
     pub fn render(&mut self, window: RECT, shapes: &[LensShape], light: f32, scale: f32, tone: Tone) {
-        if self.capture.is_none() || shapes.is_empty() {
+        if !self.capturing() || shapes.is_empty() {
             return;
         }
         // The bevel fits the smallest shape, so a slim pill isn't all edge.
@@ -621,15 +449,14 @@ impl Lens {
         let blur = blur_for(tone.tint) * scale;
         let reach = (refraction * (1.0 + CHROMA) + blur).ceil() as i32 + 2;
         self.copy(window, reach);
-        let Some(capture) = self.capture.as_ref() else { return };
         if !self.primed {
             return;
         }
-        let Some(strip) = capture.strip.as_ref() else { return };
+        let Some(strip) = self.strip.as_ref() else { return };
         let (width, height) = ((window.right - window.left).max(1) as u32, (window.bottom - window.top).max(1) as u32);
         let mut c = Constants {
             // The window's top-left within the strip the shader reads.
-            origin: [(window.left - capture.origin.0 - strip.at.0 as i32) as f32, (window.top - capture.origin.1 - strip.at.1 as i32) as f32],
+            origin: [(window.left - self.origin.0 - strip.at.0 as i32) as f32, (window.top - self.origin.1 - strip.at.1 as i32) as f32],
             screen_size: [strip.size.0 as f32, strip.size.1 as f32],
             bevel,
             refraction,
@@ -680,6 +507,12 @@ impl Lens {
             // No vsync wait: the compositor picks the frame up on its own beat.
             self.swapchain.Present(0, 0).ok()
         }
+    }
+}
+
+impl Drop for Lens {
+    fn drop(&mut self) {
+        screen::part(self.id);
     }
 }
 

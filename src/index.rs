@@ -63,6 +63,8 @@ pub enum Icon {
     File(String),
     /// A shell item by its parsing name, by its icon only (the Recycle Bin).
     Item(String),
+    /// TIDE Settings': drawn, not loaded (`kit::settings_icon`).
+    Own,
 }
 
 pub const SETTINGS_APP: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
@@ -320,6 +322,7 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
         let path = match icon {
             Icon::App(id) => format!("shell:AppsFolder\\{id}"),
             Icon::File(p) | Icon::Item(p) => p.clone(),
+            Icon::Own => return None,
         };
         let item: IShellItem = match SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) {
             Ok(i) => i,
@@ -332,7 +335,7 @@ fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
         // Apps by their icon; files by a thumbnail where there is one
         // (pictures, PDFs), as Spotlight shows them, else their type's icon.
         let tries: &[SIIGBF] = match icon {
-            Icon::App(_) | Icon::Item(_) => &[SIIGBF_ICONONLY],
+            Icon::App(_) | Icon::Item(_) | Icon::Own => &[SIIGBF_ICONONLY],
             Icon::File(_) => &[SIIGBF(0), SIIGBF_ICONONLY],
         };
         tries.iter().find_map(|&flags| image(&factory, size, flags))

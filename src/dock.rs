@@ -18,7 +18,7 @@
 
 use crate::bar::Palette;
 use crate::index::{Icon, Pixels};
-use crate::kit::{ease_in_out, paint, rgba, timespan, Kit};
+use crate::kit::{ease_in_out, paint, rgba, timespan, Kit, ShadowShape};
 use crate::spring::Spring;
 use std::collections::HashMap;
 use windows::core::{w, ComInterface, Result, HSTRING};
@@ -50,9 +50,8 @@ const BOUNCE_H: f32 = 0.47;
 const BOUNCE_S: f32 = 0.62;
 /// An app asking for attention jumps higher, three times.
 const ATTENTION_H: f32 = 0.7;
-const ATTENTION_BOUNCES: u32 = 3;
 /// Launch bounces stop after this long whatever happens.
-const BOUNCE_LIMIT_S: f32 = 15.0;
+pub const BOUNCE_LIMIT_S: f32 = 10.0;
 /// The name above an icon: a capsule with a tail pointing at it.
 const LABEL_H: f32 = 23.0;
 const LABEL_PAD: f32 = 12.0;
@@ -143,6 +142,8 @@ struct Bounce {
     t: f32,
     /// Stop at the end of the current jump.
     stop: bool,
+    /// Or after this many.
+    most: u32,
 }
 
 impl Bounce {
@@ -332,7 +333,7 @@ pub struct Dock {
     whole: ContainerVisual,
     shadow_visual: SpriteVisual,
     shadow: DropShadow,
-    mask_radius: f32,
+    shadow_shape: ShadowShape,
     glass_root: ContainerVisual,
     glass_clip: CompositionRoundedRectangleGeometry,
     glass: SpriteVisual,
@@ -384,6 +385,10 @@ pub struct Dock {
     /// Something changed that the next frame must show.
     dirty: bool,
     motion: bool,
+    /// Times the Mac's speed.
+    speed: f32,
+    /// Open apps have a dot.
+    dots: bool,
     /// Where things are now (px), from the last frame.
     spots: Vec<Spot>,
     glass_rect: (f32, f32, f32, f32),
@@ -450,7 +455,7 @@ impl Dock {
             whole,
             shadow_visual,
             shadow,
-            mask_radius: -1.0,
+            shadow_shape: ShadowShape::new(),
             glass_root,
             glass_clip,
             glass,
@@ -492,6 +497,8 @@ impl Dock {
             pressed: None,
             dirty: true,
             motion: true,
+            speed: 1.0,
+            dots: true,
             spots: Vec::new(),
             glass_rect: (0.0, 0.0, 0.0, 0.0),
             icon_pixels: HashMap::new(),
@@ -526,8 +533,17 @@ impl Dock {
         self.shadow.SetOpacity(self.palette.shadow * 0.35)
     }
 
-    pub fn set_motion(&mut self, motion: bool) {
+    /// Show a dot under open apps, or don't.
+    pub fn set_dots(&mut self, on: bool) {
+        self.dots = on;
+        for t in &self.tiles {
+            let _ = t.dot.SetIsVisible(t.info.running && on);
+        }
+    }
+
+    pub fn set_motion(&mut self, motion: bool, speed: f32) {
         self.motion = motion;
+        self.speed = speed;
     }
 
     /// The icon size (points) and the magnification (1: none). `dragging`:
@@ -761,7 +777,7 @@ impl Dock {
                 }
                 t.leaving = false;
                 t.presence.target = 1.0;
-                t.dot.SetIsVisible(info.running)?;
+                t.dot.SetIsVisible(info.running && self.dots)?;
                 t.info = info;
                 next.push(t);
             } else {
@@ -816,7 +832,7 @@ impl Dock {
         self.holder(info.kind).Children()?.InsertAtTop(&icon)?;
         let dot = c.CreateSpriteVisual()?;
         dot.SetBrush(&self.dot_brush)?;
-        dot.SetIsVisible(info.running)?;
+        dot.SetIsVisible(info.running && self.dots)?;
         self.icons.Children()?.InsertAtTop(&dot)?;
         if info.kind == Kind::Divider {
             icon.SetIsVisible(false)?;
@@ -1139,12 +1155,21 @@ impl Dock {
     }
 
     /// Bounce `key`'s icon while its app starts (until `landed`).
-    pub fn bounce(&mut self, key: &str, attention: bool) {
-        let kind = if attention { BounceKind::Attention } else { BounceKind::Launch };
+    pub fn bounce(&mut self, key: &str) {
+        self.jump(key, BounceKind::Launch, u32::MAX);
+    }
+
+    /// `key`'s app wants attention: jump, `most` times unless it's looked
+    /// at before.
+    pub fn call(&mut self, key: &str, most: u32) {
+        self.jump(key, BounceKind::Attention, most);
+    }
+
+    fn jump(&mut self, key: &str, kind: BounceKind, most: u32) {
         if let Some(t) = self.tiles.iter_mut().find(|t| t.info.key == key) {
             match &mut t.bounce {
                 Some(b) if b.kind == kind => b.stop = false,
-                _ => t.bounce = Some(Bounce { kind, t: 0.0, stop: false }),
+                _ => t.bounce = Some(Bounce { kind, t: 0.0, stop: false, most }),
             }
         }
         self.dirty = true;
@@ -1173,6 +1198,9 @@ impl Dock {
 
     /// Move everything on by `dt` seconds. True while still moving.
     pub fn step(&mut self, dt: f32) -> Result<bool> {
+        // Icons jump at the same pace whatever the speed: gravity's.
+        let fall = dt;
+        let dt = dt * self.speed;
         self.amount.step(dt);
         self.icon_size.step(dt);
         self.slide.t = (self.slide.t + dt).min(self.slide.len);
@@ -1190,11 +1218,11 @@ impl Dock {
             }
             if let Some(b) = &mut t.bounce {
                 let before = b.jumps();
-                b.t += dt;
+                b.t += fall;
                 let ended = b.jumps() > before;
                 let done = match b.kind {
                     BounceKind::Launch => (b.stop && ended) || b.t > BOUNCE_LIMIT_S,
-                    BounceKind::Attention => b.jumps() >= ATTENTION_BOUNCES || (b.stop && ended),
+                    BounceKind::Attention => b.jumps() >= b.most || (b.stop && ended),
                 };
                 if done {
                     t.bounce = None;
@@ -1378,10 +1406,7 @@ impl Dock {
         self.rim_shape.SetStrokeThickness(hair)?;
         self.shadow_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.shadow_visual.SetSize(size)?;
-        if (self.mask_radius - r).abs() > 0.5 {
-            self.mask_radius = r;
-            self.shadow.SetMask(&self.kit.rounded_mask(r)?)?;
-        }
+        self.shadow_shape.fit(&self.kit.compositor, &self.kit.graphics, &self.shadow, w, h, r)?;
         if let Some(b) = &self.lens_brush {
             // Mac glass is drawn for the band around the glass.
             let (band_top, _) = self.lens_band();

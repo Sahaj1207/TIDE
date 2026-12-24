@@ -11,7 +11,7 @@
 
 use crate::bar::Palette;
 use crate::dockwin::StageView;
-use crate::kit::{paint, rgba, timespan, Kit};
+use crate::kit::{paint, rgba, timespan, Kit, ShadowShape};
 use crate::{elog, info, lens};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -43,21 +43,20 @@ const BLINK_MS: u32 = 45;
 const HIDE_TIMER: usize = 4;
 const FADE_MS: u32 = 140;
 
-const PAD: f32 = 5.0;
-const ROW_H: f32 = 24.0;
+pub const PAD: f32 = 5.0;
+pub const ROW_H: f32 = 24.0;
 const LINE_H: f32 = 11.0;
 const TITLE_H: f32 = 34.0;
-const SWITCH_H: f32 = 34.0;
-const SLIDER_H: f32 = 56.0;
 const RADIUS: f32 = 13.0;
 const HOT_RADIUS: f32 = 8.0;
 const TEXT: f32 = 13.0;
 /// Where text starts, with and without room for check marks.
 const INDENT: f32 = 12.0;
 const CHECKED_INDENT: f32 = 24.0;
+/// Where text starts in a menu with check marks, from its left edge.
+pub const TEXT_X: f32 = PAD + CHECKED_INDENT;
 const MIN_W: f32 = 150.0;
 const MAX_TEXT: f32 = 300.0;
-const PANEL_W: f32 = 340.0;
 /// Between a menu and its submenu.
 const SUB_GAP: f32 = 8.0;
 /// Around the panes, for their shadows.
@@ -68,9 +67,6 @@ pub enum Row {
     Item { title: String, id: u32, checked: bool, enabled: bool, keys: String, sub: Vec<Row> },
     Line,
     Title(String),
-    Switch { title: String, id: u32, on: bool },
-    /// `value` runs from 0 to 1.
-    Slider { title: String, id: u32, value: f32, low: String, high: String },
 }
 
 impl Row {
@@ -99,8 +95,6 @@ impl Row {
             Row::Item { .. } => ROW_H,
             Row::Line => LINE_H,
             Row::Title(_) => TITLE_H,
-            Row::Switch { .. } => SWITCH_H,
-            Row::Slider { .. } => SLIDER_H,
         }
     }
 
@@ -114,9 +108,6 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
     Item(u32),
-    Switch(u32, bool),
-    /// A slider's new value; the last flag: let go.
-    Slide(u32, f32, bool),
     /// The menu went away (after any `Item`).
     Closed,
 }
@@ -131,7 +122,9 @@ pub enum Anchor {
 
 struct Slab {
     root: ContainerVisual,
-    shadow: SpriteVisual,
+    shadow_visual: SpriteVisual,
+    shadow: DropShadow,
+    shadow_shape: ShadowShape,
     clip: CompositionRoundedRectangleGeometry,
     glass: SpriteVisual,
     tint: SpriteVisual,
@@ -159,7 +152,6 @@ struct Menu {
     fallback: CompositionBrush,
     tint_brush: CompositionColorBrush,
     rim_brush: CompositionColorBrush,
-    shadow: DropShadow,
     lens: Option<lens::Lens>,
     glass_ok: bool,
     stage: Option<Rc<StageView>>,
@@ -176,7 +168,6 @@ struct Menu {
     previous: HWND,
     /// The row the pointer has moved on to while a submenu is open.
     pending: Option<usize>,
-    dragging: Option<usize>,
     picked: Option<(u32, u32)>,
     tracking: bool,
 }
@@ -251,8 +242,6 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
         let whole = c.CreateContainerVisual()?;
         whole.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&whole)?;
-        let shadow = c.CreateDropShadow()?;
-        shadow.SetColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
         let menu = Menu {
             hwnd,
             _target: target,
@@ -261,7 +250,6 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
             fallback: c.CreateHostBackdropBrush()?.cast()?,
             tint_brush: c.CreateColorBrushWithColor(palette.tint)?,
             rim_brush: c.CreateColorBrushWithColor(palette.rim)?,
-            shadow,
             lens: None,
             glass_ok: false,
             stage,
@@ -276,7 +264,6 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
             window: RECT::default(),
             previous: HWND(0),
             pending: None,
-            dragging: None,
             picked: None,
             tracking: false,
             kit: kit.clone(),
@@ -286,9 +273,15 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
     }
 }
 
-/// Mac glass may be used.
-pub fn glass_allowed() {
+/// Mac glass may be used (or no longer).
+pub fn set_liquid(on: bool) {
     with(|m| {
+        if !on {
+            m.glass_ok = false;
+            m.lens = None;
+            lens::exclude_from_capture(&[m.hwnd], false);
+            return;
+        }
         m.glass_ok = m.stage.is_none() && lens::exclude_from_capture(&[m.hwnd], true);
         if m.glass_ok && m.lens.is_none() {
             // Ahead of the first menu, so that one's as quick as the rest.
@@ -347,7 +340,6 @@ pub fn close(restore: bool) {
         }
         m.open = false;
         m.picked = None;
-        m.dragging = None;
         let _ = m.fade_out();
         Some((m.who, m.previous))
     })
@@ -368,7 +360,6 @@ impl Menu {
         self.scale = scale;
         self.who = who;
         self.pending = None;
-        self.dragging = None;
         self.picked = None;
         // From one menu to the next: still where it was before the first.
         let front = unsafe { GetForegroundWindow() };
@@ -410,10 +401,6 @@ impl Menu {
         let (ox, oy) = (self.window.left, self.window.top);
         self.subs = subs.into_iter().map(|(i, x, y, w, h)| (i, (x - ox) as f32, (y - oy) as f32, w as f32, h as f32)).collect();
         self.panes = vec![Pane { rows, x: (x - ox) as f32, y: (y - oy) as f32, w: w as f32, h: h as f32, hot: None }];
-        self.shadow.SetBlurRadius(26.0 * s)?;
-        self.shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
-        self.shadow.SetOpacity(self.palette.shadow * 0.9)?;
-        self.shadow.SetMask(&self.kit.rounded_mask(RADIUS * s)?)?;
         self.open = true;
         self.shown = false;
         self.asked = std::time::Instant::now();
@@ -442,13 +429,7 @@ impl Menu {
         let window = self.window;
         let (p, middle) = (POINT { x: window.left + (window.right - window.left) / 2, y: window.top + (window.bottom - window.top) / 2 }, MONITOR_DEFAULTTONEAREST);
         let monitor = unsafe { MonitorFromPoint(p, middle) };
-        // A new capture always starts with the screen as it is; one that
-        // was running would say nothing until something changed.
-        let started = self.glass_ok
-            && self.lens.as_mut().is_some_and(|l| {
-                l.stop();
-                l.start(monitor)
-            });
+        let started = self.glass_ok && self.lens.as_mut().is_some_and(|l| l.start(monitor));
         if !started {
             let _ = self.glass_brushes();
             return self.reveal();
@@ -457,6 +438,8 @@ impl Menu {
             l.set_cover(window.right - window.left, window.bottom - window.top);
         }
         unsafe { SetTimer(self.hwnd, SHOW_TIMER, SHOW_MS, None) };
+        // The screen's being captured already: glass at once.
+        self.frame();
     }
 
     fn frame(&mut self) {
@@ -475,7 +458,7 @@ impl Menu {
                 lens::LensShape { cx: p.x + p.w / 2.0, cy: p.y + p.h / 2.0, half_width: p.w / 2.0, half_height: p.h / 2.0, top_radius: r, bottom_radius: r, power: 2.0 }
             })
             .collect();
-        let tone = lens::Tone { light: if self.palette.dark { 0.0 } else { 1.0 }, tint: 0.62 };
+        let tone = lens::Tone { light: if self.palette.dark { 0.0 } else { 1.0 }, tint: (crate::prefs::get().tint + 0.17).min(0.9) };
         if let Some(l) = self.lens.as_mut() {
             // Only for changes behind the menus: without this, drawing them
             // counts as a change and they'd be drawn over and over.
@@ -533,7 +516,7 @@ impl Menu {
         self.region();
         let fade = self.kit.compositor.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrame(1.0, 0.0)?;
-        fade.SetDuration(timespan(FADE_MS as f32))?;
+        fade.SetDuration(timespan(if crate::prefs::get().motion == 2 { 1.0 } else { FADE_MS as f32 }))?;
         self.whole.StartAnimation(&HSTRING::from("Opacity"), &fade)
     }
 
@@ -573,9 +556,6 @@ impl Menu {
     }
 
     fn pane_width(&self, rows: &[Row]) -> Result<f32> {
-        if rows.iter().any(|r| matches!(r, Row::Slider { .. } | Row::Switch { .. })) {
-            return Ok(PANEL_W);
-        }
         let f = self.format(false)?;
         let mut widest = 0.0f32;
         for r in rows {
@@ -598,9 +578,11 @@ impl Menu {
 
     fn slab(&self) -> Result<Slab> {
         let c = &self.kit.compositor;
-        let shadow = c.CreateSpriteVisual()?;
-        shadow.SetShadow(&self.shadow)?;
-        self.whole.Children()?.InsertAtBottom(&shadow)?;
+        let shadow_visual = c.CreateSpriteVisual()?;
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
+        shadow_visual.SetShadow(&shadow)?;
+        self.whole.Children()?.InsertAtBottom(&shadow_visual)?;
         let root = c.CreateContainerVisual()?;
         let clip = c.CreateRoundedRectangleGeometry()?;
         root.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
@@ -624,7 +606,7 @@ impl Menu {
         rim_visual.SetRelativeSizeAdjustment(all)?;
         root.Children()?.InsertAtTop(&rim_visual)?;
         self.whole.Children()?.InsertAtTop(&root)?;
-        Ok(Slab { root, shadow, clip, glass, tint, rim, rim_visual, content })
+        Ok(Slab { root, shadow_visual, shadow, shadow_shape: ShadowShape::new(), clip, glass, tint, rim, rim_visual, content })
     }
 
     fn draw_all(&mut self) -> Result<()> {
@@ -635,7 +617,7 @@ impl Menu {
         for (i, slab) in self.slabs.iter().enumerate() {
             let on = i < self.panes.len();
             slab.root.SetIsVisible(on)?;
-            slab.shadow.SetIsVisible(on)?;
+            slab.shadow_visual.SetIsVisible(on)?;
         }
         for i in 0..self.panes.len() {
             self.draw(i)?;
@@ -643,9 +625,14 @@ impl Menu {
         self.glass_brushes()
     }
 
-    fn draw(&self, i: usize) -> Result<()> {
-        let (slab, p) = (&self.slabs[i], &self.panes[i]);
+    fn draw(&mut self, i: usize) -> Result<()> {
         let s = self.scale;
+        let (slab, p) = (&mut self.slabs[i], &self.panes[i]);
+        slab.shadow.SetBlurRadius(26.0 * s)?;
+        slab.shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
+        slab.shadow.SetOpacity(self.palette.shadow * 0.9)?;
+        slab.shadow_shape.fit(&self.kit.compositor, &self.kit.graphics, &slab.shadow, p.w, p.h, RADIUS * s)?;
+        let slab = &self.slabs[i];
         let size = Vector2 { X: p.w, Y: p.h };
         let at = Vector3 { X: p.x, Y: p.y, Z: 0.0 };
         let r = Vector2 { X: RADIUS * s, Y: RADIUS * s };
@@ -653,8 +640,8 @@ impl Menu {
         slab.root.SetSize(size)?;
         slab.clip.SetSize(size)?;
         slab.clip.SetCornerRadius(r)?;
-        slab.shadow.SetOffset(at)?;
-        slab.shadow.SetSize(size)?;
+        slab.shadow_visual.SetOffset(at)?;
+        slab.shadow_visual.SetSize(size)?;
         let hair = s.max(1.0);
         slab.rim.SetOffset(Vector2 { X: hair / 2.0, Y: hair / 2.0 })?;
         slab.rim.SetSize(Vector2 { X: p.w - hair, Y: p.h - hair })?;
@@ -709,35 +696,6 @@ impl Menu {
                     }
                     Row::Title(t) => {
                         dc.DrawTextLayout(at((PAD + 12.0) * s, y), &self.kit.text(t, &bold, p.w - 40.0 * s, h)?.0, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    }
-                    Row::Switch { title, on, .. } => {
-                        dc.DrawTextLayout(at((PAD + 12.0) * s, y), &self.kit.text(title, &plain, p.w - 90.0 * s, h)?.0, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        // macOS's small switch: 32 x 18, its knob 14.
-                        let (sw, sh) = (32.0 * s, 18.0 * s);
-                        let (sx, sy) = (p.w - (PAD + 12.0) * s - sw, y + (h - sh) / 2.0);
-                        let track = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh }, radiusX: sh / 2.0, radiusY: sh / 2.0 };
-                        dc.FillRoundedRectangle(&track, if *on { &hot } else { &hair_ink });
-                        let knob = 7.0 * s;
-                        let kx = if *on { sx + sw - sh / 2.0 } else { sx + sh / 2.0 };
-                        dc.FillEllipse(&D2D1_ELLIPSE { point: at(kx, sy + sh / 2.0), radiusX: knob, radiusY: knob }, &white);
-                    }
-                    Row::Slider { title, value, low, high, .. } => {
-                        dc.DrawTextLayout(at((PAD + 12.0) * s, y), &self.kit.text(title, &plain, p.w - 40.0 * s, 24.0 * s)?.0, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        let (x0, x1) = track(p.w, s);
-                        let cy = y + 34.0 * s;
-                        let pill = |l: f32, r: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: l, top: cy - 2.0 * s, right: r, bottom: cy + 2.0 * s }, radiusX: 2.0 * s, radiusY: 2.0 * s };
-                        dc.FillRoundedRectangle(&pill(x0, x1), &hair_ink);
-                        let kx = x0 + (x1 - x0) * value.clamp(0.0, 1.0);
-                        dc.FillRoundedRectangle(&pill(x0, kx), &hot);
-                        // Tahoe's knob: a small white capsule.
-                        let (kw, kh) = (11.0 * s, 7.5 * s);
-                        let knob = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: kx - kw, top: cy - kh, right: kx + kw, bottom: cy + kh }, radiusX: kh, radiusY: kh };
-                        dc.FillRoundedRectangle(&knob, &white);
-                        dc.DrawRoundedRectangle(&knob, &hair_ink, 1.0, None);
-                        let small = self.kit.format(10.0 * s, DWRITE_FONT_WEIGHT_REGULAR)?;
-                        dc.DrawTextLayout(at(x0, y + 41.0 * s), &self.kit.text(low, &small, 100.0 * s, 14.0 * s)?.0, &faint, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        let (l, w) = self.kit.text(high, &small, 100.0 * s, 14.0 * s)?;
-                        dc.DrawTextLayout(at(x1 - w, y + 41.0 * s), &l, &faint, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     }
                 }
             }
@@ -808,32 +766,11 @@ impl Menu {
         }
     }
 
-    /// Act on the row at a click: true if a plain item was chosen (it blinks
-    /// first), else what to report now.
-    fn click(&mut self, x: f32, y: f32, down: bool) -> Option<Pick> {
-        let (pane, row) = self.hit(x, y)?;
-        let row = row?;
-        if !matches!(self.panes[pane].rows[row], Row::Item { .. }) {
-            if !down {
-                return None;
-            }
-            if let Row::Switch { id, on, .. } = &mut self.panes[pane].rows[row] {
-                *on = !*on;
-                let p = Pick::Switch(*id, *on);
-                let _ = self.draw(pane);
-                return Some(p);
-            }
-            if matches!(self.panes[pane].rows[row], Row::Slider { .. }) {
-                self.dragging = Some(row);
-                unsafe { SetCapture(self.hwnd) };
-                return self.slide(x, false);
-            }
-            return None;
-        }
-        if !down {
+    /// Act on a click: a plain item blinks, then it's chosen.
+    fn click(&mut self, x: f32, y: f32) {
+        if let Some((pane, Some(row))) = self.hit(x, y) {
             self.pick(pane, row);
         }
-        None
     }
 
     fn pick(&mut self, pane: usize, row: usize) {
@@ -850,22 +787,6 @@ impl Menu {
                 unsafe { SetTimer(self.hwnd, BLINK_TIMER, BLINK_MS, None) };
             }
         }
-    }
-
-    fn slide(&mut self, x: f32, done: bool) -> Option<Pick> {
-        let row = self.dragging?;
-        let s = self.scale;
-        let p = &mut self.panes[0];
-        let (x0, x1) = track(p.w, s);
-        let at = ((x - p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        let Row::Slider { id, value, .. } = &mut p.rows[row] else { return None };
-        *value = at;
-        let out = Pick::Slide(*id, at, done);
-        if done {
-            self.dragging = None;
-        }
-        let _ = self.draw(0);
-        Some(out)
     }
 
     /// A key; Some(true) to close.
@@ -918,17 +839,7 @@ fn indent(rows: &[Row]) -> f32 {
     }
 }
 
-/// A slider's track, px from its pane's left.
-fn track(w: f32, s: f32) -> (f32, f32) {
-    ((PAD + 14.0) * s, w - (PAD + 14.0) * s)
-}
-
 unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let tell = |p: Option<Pick>| {
-        if let (Some(p), Some(who)) = (p, with(|m| m.who)) {
-            who(p);
-        }
-    };
     match msg {
         WM_MENU_LENS => {
             with(|m| m.frame());
@@ -942,19 +853,13 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_MOUSEMOVE => {
             let (x, y) = crate::mouse(lparam);
-            let p = with(|m| {
+            with(|m| {
                 if !m.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     m.tracking = TrackMouseEvent(&mut t).as_bool();
                 }
-                if m.dragging.is_some() {
-                    return m.slide(x, false);
-                }
                 m.moved(x, y);
-                None
-            })
-            .flatten();
-            tell(p);
+            });
             LRESULT(0)
         }
         crate::dockwin::WM_MOUSELEAVE => {
@@ -968,23 +873,14 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = crate::mouse(lparam);
-            let (p, outside) = with(|m| (m.click(x, y, true), m.hit(x, y).is_none())).unwrap_or((None, false));
-            tell(p);
-            if outside {
+            if with(|m| m.hit(x, y).is_none()).unwrap_or(false) {
                 close(true);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let (x, y) = crate::mouse(lparam);
-            let dragging = with(|m| m.dragging.is_some()).unwrap_or(false);
-            if dragging {
-                let _ = ReleaseCapture();
-                let p = with(|m| m.slide(x, true)).flatten();
-                tell(p);
-            } else {
-                with(|m| m.click(x, y, false));
-            }
+            with(|m| m.click(x, y));
             LRESULT(0)
         }
         WM_KEYDOWN => {

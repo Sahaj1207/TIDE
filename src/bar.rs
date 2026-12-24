@@ -15,6 +15,7 @@
 //! Sizes are logical px (Apple's points), multiplied by the display scale.
 
 use crate::index::{Icon, Pixels};
+use crate::kit::ShadowShape;
 use crate::search::Results;
 use crate::spring::Spring;
 use crate::text::Field;
@@ -295,8 +296,7 @@ struct Slab {
     /// In the shadow layer under all the glass, following `root`.
     shadow_visual: SpriteVisual,
     shadow: DropShadow,
-    /// The shadow's shape for the current corner radius (stretches to any size).
-    mask_radius: f32,
+    shadow_shape: ShadowShape,
     glass: SpriteVisual,
     /// Mac glass's brush, kept so it can follow the slab as it moves.
     lens_brush: Option<CompositionSurfaceBrush>,
@@ -350,7 +350,7 @@ impl Slab {
             root,
             shadow_visual,
             shadow,
-            mask_radius: -1.0,
+            shadow_shape: ShadowShape::new(),
             glass,
             lens_brush: None,
             clip,
@@ -393,23 +393,7 @@ impl Slab {
         // A soft, deep shadow, as under macOS panels.
         self.shadow.SetBlurRadius(42.0 * scale)?;
         self.shadow.SetOffset(Vector3 { X: 0.0, Y: 14.0 * scale, Z: 0.0 })?;
-        if (self.mask_radius - radius).abs() > 0.01 {
-            // A rounded square whose corners stay put as it stretches, so a
-            // slab can change size every frame without a new mask.
-            self.mask_radius = radius;
-            let side = 2.0 * radius.ceil() + 2.0;
-            let mask_surface = surface(g, side, side)?;
-            paint(&mask_surface, |dc| unsafe {
-                let black = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None)?;
-                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom: side }, radiusX: radius, radiusY: radius }, &black);
-                Ok(())
-            })?;
-            let source = c.CreateSurfaceBrushWithSurface(&mask_surface)?;
-            let grid = c.CreateNineGridBrush()?;
-            grid.SetSource(&source)?;
-            grid.SetInsets(radius.ceil() + 1.0)?;
-            self.shadow.SetMask(&grid)?;
-        }
+        self.shadow_shape.fit(c, g, &self.shadow, w, h, radius)?;
         let old = self.size;
         self.size = (w, h, radius);
         if (old.0 - w).abs() > 0.5 || self.surface_h() < content_h.max(h) - 0.5 {
