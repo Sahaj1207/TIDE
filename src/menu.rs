@@ -746,6 +746,9 @@ impl Menu {
 
     /// The pane and row at `x`, `y` px in the window.
     fn hit(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
+        if !self.open {
+            return None;
+        }
         let i = self.panes.iter().rposition(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h)?;
         let p = &self.panes[i];
         let ry = (y - p.y) / self.scale;
@@ -902,6 +905,8 @@ fn indent(rows: &[Row]) -> f32 {
 
 unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        // While it fades, clicks are for what's under it.
+        WM_NCHITTEST if !is_open() => LRESULT(HTTRANSPARENT as isize),
         WM_MENU_LENS => {
             with(|m| m.frame());
             LRESULT(0)
