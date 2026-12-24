@@ -180,6 +180,10 @@ struct Menu {
     pending: Option<usize>,
     picked: Option<(u32, u32)>,
     tracking: bool,
+    /// The button went down in this menu: letting go is a choice.
+    pressed: bool,
+    /// Where the pointer was first seen since it opened, px in the window.
+    came: Option<(f32, f32)>,
 }
 
 thread_local! {
@@ -276,6 +280,8 @@ pub fn start(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Resul
             pending: None,
             picked: None,
             tracking: false,
+            pressed: false,
+            came: None,
             kit: kit.clone(),
         };
         MENU.with(|cell| *cell.borrow_mut() = Some(menu));
@@ -366,11 +372,16 @@ impl Menu {
     fn prepare(&mut self, rows: Vec<Row>, anchor: Anchor, scale: f32, who: fn(Pick)) -> Result<(HWND, RECT, bool)> {
         unsafe {
             let _ = KillTimer(self.hwnd, HIDE_TIMER);
+            // Opened again while the last one faded: clicks are for it again.
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT.0) as i32);
         }
         self.scale = scale;
         self.who = who;
         self.pending = None;
         self.picked = None;
+        self.pressed = false;
+        self.came = None;
         // From one menu to the next: still where it was before the first.
         let front = unsafe { GetForegroundWindow() };
         if front != self.hwnd {
@@ -766,6 +777,7 @@ impl Menu {
         if self.picked.is_some() {
             return;
         }
+        self.came.get_or_insert((x, y));
         let at = self.hit(x, y);
         match at {
             // Over another row while a submenu's open: maybe on the way to it.
@@ -792,6 +804,16 @@ impl Menu {
     fn choose_nothing(&mut self, pane: usize) {
         if self.panes.get(pane).is_some_and(|p| p.hot.is_some()) {
             self.choose(pane, None);
+        }
+    }
+
+    /// The button came up: a choice, unless it only ends the click that
+    /// opened the menu.
+    fn released(&mut self, x: f32, y: f32) {
+        let (cx, cy) = *self.came.get_or_insert((x, y));
+        let went = (x - cx).hypot(y - cy) / self.scale;
+        if std::mem::take(&mut self.pressed) || dragged_to(went, self.asked.elapsed().as_millis()) {
+            self.click(x, y);
         }
     }
 
@@ -860,6 +882,14 @@ impl Menu {
     }
 }
 
+/// A menu opens as the button goes down, often with a row right under the
+/// pointer. Letting go chooses only if the pointer was dragged to a row
+/// first, as on a Mac; a plain click leaves the menu open. `went`: how far
+/// the pointer moved in the menu, points; `ms`: since it was asked for.
+fn dragged_to(went: f32, ms: u128) -> bool {
+    went > 5.0 && ms > 250
+}
+
 fn indent(rows: &[Row]) -> f32 {
     if rows.iter().any(|r| matches!(r, Row::Item { pic: Some(_), .. })) {
         PIC.0 + 19.0
@@ -904,14 +934,18 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = crate::mouse(lparam);
-            if with(|m| m.hit(x, y).is_none()).unwrap_or(false) {
+            let outside = with(|m| {
+                m.pressed = true;
+                m.hit(x, y).is_none()
+            });
+            if outside == Some(true) {
                 close(true);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let (x, y) = crate::mouse(lparam);
-            with(|m| m.click(x, y));
+            with(|m| m.released(x, y));
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -988,6 +1022,16 @@ mod tests {
         assert_eq!(next_live(&r, Some(3), 1), Some(1));
         assert_eq!(next_live(&r, Some(1), -1), Some(3));
         assert_eq!(next_live(&[Row::Line], None, 1), None);
+    }
+
+    #[test]
+    fn the_click_that_opens_a_menu_chooses_nothing() {
+        // A click, quick or slow, with a hand that isn't quite still.
+        assert!(!dragged_to(0.0, 90));
+        assert!(!dragged_to(3.0, 1500));
+        assert!(!dragged_to(9.0, 120));
+        // Held, moved to another row and let go.
+        assert!(dragged_to(ROW_H, 400));
     }
 
     #[test]

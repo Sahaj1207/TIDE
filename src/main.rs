@@ -1986,6 +1986,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && !on_stage() {
+                taskbar::session_ends();
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             // Alt+F4 closes the bar, not TIDE.
             close(true);
@@ -2330,6 +2336,11 @@ fn own_title() -> PCWSTR {
     if std::env::var_os("TIDE_ON_STAGE").is_some() || std::env::args().any(|a| a == "--stage") { w!("TIDE stage copy") } else { w!("TIDE") }
 }
 
+/// A TIDE has its windows up.
+pub fn is_running() -> bool {
+    running().0 != 0
+}
+
 fn running() -> HWND {
     unsafe { FindWindowW(CLASS, own_title()) }
 }
@@ -2471,6 +2482,7 @@ fn main() -> windows::core::Result<()> {
     if args.first().is_some_and(|a| a == "--icons") {
         helper::serve();
     }
+    taskbar::guard(&args);
     if send_to_running(&args) {
         return Ok(());
     }

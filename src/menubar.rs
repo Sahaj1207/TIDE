@@ -78,6 +78,7 @@ mod cmd {
     pub const SHUT_DOWN: u32 = 9;
     pub const LOCK: u32 = 10;
     pub const LOG_OUT: u32 = 11;
+    pub const QUIT_TIDE: u32 = 12;
     pub const HIDE: u32 = 20;
     pub const HIDE_OTHERS: u32 = 21;
     pub const SHOW_ALL: u32 = 22;
@@ -851,6 +852,7 @@ impl Bar {
                     Row::Line,
                     Row::item("TIDE Settings…", cmd::TIDE_SETTINGS),
                     Row::item(taskbar, cmd::TASKBAR),
+                    Row::item("Quit TIDE", cmd::QUIT_TIDE),
                     Row::Line,
                     Row::item("Force Quit…", cmd::FORCE_QUIT),
                     Row::Line,
@@ -1155,6 +1157,7 @@ fn on_pick(p: Pick) {
         cmd::FORCE_QUIT => crate::launch("taskmgr.exe".into()),
         cmd::TIDE_SETTINGS => crate::settings::open(crate::settings::GENERAL),
         cmd::TASKBAR => dockwin::set_taskbar(!crate::taskbar::wanted()),
+        cmd::QUIT_TIDE if !crate::only_staged("quit TIDE") => crate::quit(),
         cmd::SLEEP => power::sleep(),
         cmd::LOCK => power::lock(),
         cmd::RESTART => ask_first(power::End::Restart),
@@ -1199,9 +1202,19 @@ fn on_pick(p: Pick) {
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        // What's in front stays so: Search, clicked shut by its icon, would
+        // have closed by itself first, and then come up again.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, _) = crate::mouse(lparam);
-            match with(|b| b.slot_at(x)).flatten() {
+            let slot = with(|b| b.slot_at(x)).flatten();
+            if slot != Some(Slot::Search) {
+                crate::put_search_away();
+            }
+            if slot != Some(Slot::Controls) {
+                crate::control::close(true);
+            }
+            match slot {
                 Some(slot) => act(slot, true),
                 None => menu::close(true),
             }

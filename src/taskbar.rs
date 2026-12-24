@@ -7,6 +7,10 @@
 //! back whenever TIDE quits, and at TIDE's next start if TIDE was stopped
 //! without quitting. `tide --taskbar show` puts it back by hand.
 //!
+//! A guard makes sure of it: a second, tiny copy (`tide --guard`) that only
+//! waits for TIDE to end. If TIDE was stopped by force (Task Manager) or
+//! crashed, it puts the taskbar back; the PC never stays without one.
+//!
 //! Off unless the user turns it on (`tide --taskbar hide`).
 
 use crate::info;
@@ -136,6 +140,7 @@ fn hide() {
             state
         }
     };
+    post_guard();
     for w in trays() {
         unsafe { ShowWindow(w, SW_HIDE) };
     }
@@ -328,6 +333,69 @@ pub fn restore() {
         // Only once it's done: stopped before, the next start does it.
         note(|s| s.before = None);
         info!("taskbar: shown again in {} ms", t.elapsed().as_millis());
+    }
+}
+
+/// Windows' CREATE_NO_WINDOW.
+const NO_WINDOW: u32 = 0x0800_0000;
+
+fn start_copy(what: &str, pid: &str) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else { return };
+    let quiet = Command::new(exe).args([what, pid]).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Err(e) = quiet {
+        crate::elog!("taskbar: no guard: {e}");
+    }
+}
+
+/// Have the guard wait for this TIDE to end, once.
+fn post_guard() {
+    static POSTED: AtomicBool = AtomicBool::new(false);
+    if !POSTED.swap(true, Ordering::AcqRel) {
+        start_copy("--post-guard", &std::process::id().to_string());
+    }
+}
+
+/// `tide --post-guard PID` and `tide --guard PID`. The first only starts the
+/// second and leaves, so that it belongs to no one: what ends TIDE and all
+/// it started doesn't end the guard.
+pub fn guard(args: &[String]) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    let (Some(what), Some(pid)) = (args.first(), args.get(1)) else { return };
+    match what.as_str() {
+        "--post-guard" => start_copy("--guard", pid),
+        "--guard" => {
+            let Ok(id) = pid.parse() else { std::process::exit(1) };
+            unsafe {
+                if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, id) {
+                    // It needs next to nothing while it waits.
+                    let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                    WaitForSingleObject(p, INFINITE);
+                    CloseHandle(p);
+                }
+            }
+            put_back_if_left();
+        }
+        _ => return,
+    }
+    std::process::exit(0)
+}
+
+/// TIDE ended: if it left the taskbar hidden, and no other TIDE has taken
+/// over, show it.
+fn put_back_if_left() {
+    if read().before.is_some() && !crate::is_running() {
+        info!("taskbar: TIDE ended without quitting");
+        restore();
+    }
+}
+
+/// Windows is ending the session: what's set now is there at the next one.
+pub fn session_ends() {
+    if read().before.is_some() {
+        restore();
     }
 }
 

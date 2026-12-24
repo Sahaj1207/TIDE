@@ -10,7 +10,7 @@ use crate::dockwin::{self, StageView};
 use crate::kit::{paint, rgba, Kit, ShadowShape};
 use crate::menu::{self, Anchor, Pick, Row};
 use crate::prefs::{self, Prefs};
-use crate::{elog, login, taskbar, Pump};
+use crate::{elog, info, login, taskbar, Pump};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -154,7 +154,10 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
                 when(p.liquid(), line("tint", "Tint", slider("tint", "Clear", "Tinted"))),
             ],
             vec![line("motion", "Animations", choice("motion", &prefs::MOTION))],
-            vec![line("defaults", "Start again with TIDE’s own settings", Control::Button("Reset…"))],
+            vec![
+                line("defaults", "Start again with TIDE’s own settings", Control::Button("Reset…")),
+                line("quit", "Quit TIDE and go back to Windows’ own look", Control::Button("Quit")),
+            ],
         ],
         DOCK => vec![
             vec![
@@ -432,6 +435,9 @@ pub fn look_again() {
 
 /// Change a setting by name. `dragging`: more to come.
 pub fn set(name: &str, value: f32, dragging: bool) {
+    if !dragging {
+        info!("settings: {name} set to {value}");
+    }
     match name {
         "login" if !staged() => login::set_tide(value == 1.0),
         "taskbar" => dockwin::set_taskbar(value == 1.0),
@@ -860,6 +866,7 @@ impl Window {
                         let rows = names.iter().enumerate().map(|(k, n)| Row::check(*n, 1 + k as u32, k == at)).collect();
                         Some(Act::Choose(rows, self.over(i, names[at], at), self.scale))
                     }
+                    Control::Button(_) if l.name == "quit" => Some(Act::Quit),
                     Control::Button(_) => {
                         self.choosing = Some(l.name);
                         let rows = vec![Row::Title("Put every setting back as it came?".into()), Row::Line, Row::item("Reset", 1), Row::item("Cancel", 0)];
@@ -899,6 +906,7 @@ enum Act {
     Choose(Vec<Row>, Anchor, f32),
     Close,
     Minimize,
+    Quit,
 }
 
 fn act(hwnd: HWND, a: Option<Act>) {
@@ -906,6 +914,7 @@ fn act(hwnd: HWND, a: Option<Act>) {
         Some(Act::Set(name, v, dragging)) => set(name, v, dragging),
         Some(Act::Choose(rows, at, scale)) => menu::open(rows, at, scale, on_pick),
         Some(Act::Close) => close(hwnd),
+        Some(Act::Quit) if !crate::only_staged("quit TIDE") => crate::quit(),
         Some(Act::Minimize) if !staged() => unsafe {
             ShowWindow(hwnd, SW_MINIMIZE);
         },
@@ -947,6 +956,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let held = with(|w| p.y as f32 / w.scale < TOP && w.at(p.x as f32, p.y as f32).is_none()).unwrap_or(false);
             LRESULT(if held { HTCAPTION } else { HTCLIENT } as isize)
         }
+        // A click beside its open choices only closes them, as on a Mac.
+        WM_MOUSEACTIVATE if menu::is_open() => LRESULT(MA_ACTIVATEANDEAT as isize),
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
             with(|w| {
@@ -963,7 +974,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 }
             });
-            LRESULT(0)
+            // Windows' part gives it the keyboard.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
             let (x, y) = crate::mouse(lparam);
@@ -996,6 +1008,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if menu::is_open() {
+                menu::close(true);
+                return LRESULT(0);
+            }
             let (x, y) = crate::mouse(lparam);
             let a = with(|w| w.press(x, y)).flatten();
             act(hwnd, a);
@@ -1072,10 +1088,10 @@ mod tests {
         for name in prefs::NAMES {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        for name in ["login", "taskbar", "defaults"] {
+        for name in ["login", "taskbar", "defaults", "quit"] {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        assert_eq!(lines.len(), prefs::NAMES.len() + 3);
+        assert_eq!(lines.len(), prefs::NAMES.len() + 4);
     }
 
     #[test]
@@ -1140,6 +1156,26 @@ mod tests {
         }
         crate::kit::save_picture(&kit, 256, 256, "settings-icon", |dc| crate::kit::settings_icon(dc, 256.0)).unwrap();
         crate::end();
+    }
+
+    /// `cargo test -- --ignored --nocapture map_of_settings`: where every
+    /// row is, for a test that clicks them all.
+    #[test]
+    #[ignore]
+    fn map_of_settings() {
+        for section in 0..SECTIONS.len() {
+            let groups = page(section, &Prefs::default(), &Facts { shortcut: Some(0), ..Facts::default() });
+            let rows = places(&groups).1;
+            for (l, (y, h)) in groups.iter().flatten().zip(rows) {
+                let (kind, n) = match l.control {
+                    Control::Switch(_) => ("switch", 0),
+                    Control::Slider(..) => ("slider", 0),
+                    Control::Choice(names, _) => ("choice", names.len()),
+                    Control::Button(_) => ("button", 0),
+                };
+                println!("ROW {section} {} {kind} {n} {y} {h}", l.name);
+            }
+        }
     }
 
     #[test]
