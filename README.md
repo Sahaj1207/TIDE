@@ -14,6 +14,8 @@ What sets it apart:
 - **Light.** Under 100 MB for everything, nothing running while it's still.
 - **Private.** No account, no network. What you copy is kept in memory only,
   and only if you ask.
+- **Yours to dress.** Six themes, four icon styles, any picture for any app,
+  and widgets and desktop icons that match.
 - **It replaces nothing.** Explorer stays; quit TIDE and Windows is as before.
 
 ## What it does
@@ -169,6 +171,37 @@ What sets it apart:
   or two windows side by side or one above the other, or four in quarters,
   by Ctrl+Alt with arrows and letters, the Window menu or Search. With the Mac's even margins if wanted.
 
+### Looks
+
+- Every app's icon stands on a Mac's rounded tile, whatever shape it came
+  in, in one of macOS 26's four styles: Default, Dark, Clear or Tinted; or
+  as Windows has it. The Dock and Search both follow. An icon that
+  has a tile of its own keeps it; a loose sign gets one that suits its
+  colours.
+- Themes set the appearance, the icons and the colour in one click: Mac,
+  Midnight, Crystal, Sunset, Rose, Windows. Change something and the result
+  is kept as Yours.
+- Any picture for one app: right-click it in the Dock, Options, Change
+  Icon. Use Its Own Icon goes back.
+- Match the icons on the desktop (off until turned on): the user's own
+  shortcuts to apps and games take the style too. Every shortcut is kept
+  byte for byte first and put back, date and all, when this is turned off,
+  when TIDE quits and when it's uninstalled. Files, folders, web links and
+  shortcuts for everyone on the PC stay as they are. On a desktop that
+  OneDrive syncs, the shortcuts look blank on the other PCs, and Settings
+  says so.
+
+### Widgets
+
+- On the desktop, under every window (off until turned on): a clock, the
+  month, the battery, what's playing with its buttons, and processor,
+  memory and disk. Drag one and it settles in the nearest free place;
+  right-click to remove it. They follow the icon style; Clear ones are
+  glass over the wallpaper, writing in dark where it's bright.
+- They draw only when what they show changes: the clock once a minute, the
+  calendar once a day, a song when the player says so.
+- Nothing is fetched, so there's no weather.
+
 ### The welcome
 
 - The first time, TIDE says what there is and offers four choices: hide the
@@ -182,10 +215,11 @@ From the TIDE menu, or the Dock's right-click menu. Laid out as System
 Settings is: sections down the side, rows in rounded groups. Everything
 works at once and is saved; Reset puts it all back.
 
-- General: open TIDE at login, hide the Windows taskbar, light, dark or
-  automatic, Liquid glass (live) or Frosted (Windows' own blur: lighter on
-  the PC, and it shows in screen recordings), how tinted the glass is, and
-  animations at the Mac's speed, faster, or off.
+- General: open TIDE at login, hide the Windows taskbar, and animations at
+  the Mac's speed, faster, or off.
+- Appearance: the theme, light, dark or automatic, the colour, the icon and
+  widget style, Liquid glass (live) or Frosted (Windows' own blur: lighter
+  on the PC, and it shows in screen recordings), and how tinted it is.
 - Dock: size, magnification and how much, hiding and how long the pointer
   waits at the edge, what an app wanting attention does, the launch
   bounce, dots, minimizing into the app's icon.
@@ -193,6 +227,7 @@ works at once and is saved; Reset puts it all back.
   percentage.
 - Windows: the keys and the corner that show every window, the keys for
   places, margins.
+- Desktop: matching the icons there, and which widgets.
 - Search: its shortcut (Alt+Space, Ctrl+Space, Win+Alt+Space or
   Ctrl+Alt+Space; if another app holds it, it says so and uses the next
   free one), whether files are found too, and the clipboard history.
@@ -263,10 +298,14 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--set NAME VALUE` changes a setting of a running TIDE: `size`, `magnify`,
 `peak`, `autohide`, `wait` (ms), `attention`, `bounce`, `dots`, `intoicon`,
 `menubar`, `percent`, `date`, `seconds`, `clock`, `glass`, `tint`, `motion`,
-`look`, `shortcut`, `files`, `clips`; a number, on or off, or a choice's place in its
+`look`, `shortcut`, `files`, `clips`, `theme`, `icons`, `color`, `deskicons`,
+`widgets`, `wclock`, `wcalendar`, `wbattery`, `wmusic`, `wpc`; a number, on or off, or a choice's place in its
 list from 0. Pictures of every Settings section without opening it:
-`cargo test pictures_of_settings -- --ignored`. The log is at
-`%LOCALAPPDATA%\TIDE\tide.log`.
+`cargo test pictures_of_settings -- --ignored`; of every icon style:
+`cargo test pictures_of_styles -- --ignored`. The log is at
+`%LOCALAPPDATA%\TIDE\tide.log`. `--desktop-icons` dresses the desktop's
+shortcuts as the settings say, `--desktop-icons off` puts them back; on the
+stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 
 ## Layout
 
@@ -305,4 +344,7 @@ list from 0. Pictures of every Settings section without opening it:
 - `src/power.rs`: sleep, lock, restart, shut down, log out
 - `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back
 - `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward
+- `src/style.rs`: the tile and the four icon styles (unit-tested)
+- `src/deskicons.rs`: the desktop's shortcuts in the same style, and back (unit-tested)
+- `src/widgets.rs`: the widgets on the desktop (unit-tested)
 - `src/stage.rs`: the stand-in desktop for testing

@@ -1387,6 +1387,8 @@ impl Bar {
     pub fn restyle(&mut self) {
         self.bitmaps.retain(|(icon, _), _| crate::style::app_key(icon).is_none());
         self.icon_pixels.clear();
+        // The list as it is needs drawing again too.
+        self.drawn = None;
     }
 
     /// An icon or picture arrived from the worker.

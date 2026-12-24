@@ -346,6 +346,7 @@ fn restyle_all() {
         app.bar.restyle();
         if app.state == State::Shown {
             app.redraw();
+            app.draw_results(false);
         }
     });
 }
