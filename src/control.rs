@@ -196,6 +196,16 @@ pub fn set_palette(palette: Palette) {
     });
 }
 
+/// "2 h left", "1 h 20 min left": the minute that's begun counts.
+fn left(secs: u64) -> String {
+    let m = secs.div_ceil(60).max(1);
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min left"),
+        (h, 0) => format!("{h} h left"),
+        (h, m) => format!("{h} h {m} min left"),
+    }
+}
+
 /// Something it shows was changed from elsewhere.
 pub fn look_again() {
     if is_open() {
@@ -523,8 +533,7 @@ impl Control {
             let awake = match system::awake_left() {
                 _ if !system::awake() => "Off".to_string(),
                 None => "On".into(),
-                Some(s) if s >= 3600 => format!("{} h {} min left", s / 3600, s / 60 % 60),
-                Some(s) => format!("{} min left", s / 60 + 1),
+                Some(s) => left(s),
             };
             let awake = awake.as_str();
             for (n, (title, state)) in [("Wi-Fi", wifi), ("Bluetooth", bluetooth), ("Keep Awake", awake)].into_iter().enumerate() {
@@ -1032,6 +1041,14 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_left() {
+        let all = [(7199, "2 h left"), (7100, "1 h 59 min left"), (3599, "1 h left"), (90, "2 min left"), (1, "1 min left"), (0, "1 min left")];
+        for (secs, says) in all {
+            assert_eq!(super::left(secs), says);
+        }
+    }
 
     #[test]
     fn pieces_keep_apart_and_line_up() {

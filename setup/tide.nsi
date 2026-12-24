@@ -52,8 +52,9 @@ Page custom Choose Chosen
 !define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "TIDE is ready."
 !insertmacro MUI_PAGE_INSTFILES
 
+!define MUI_FINISHPAGE_TEXT_LARGE
 !define MUI_FINISHPAGE_TITLE "TIDE is ready"
-!define MUI_FINISHPAGE_TEXT "It greets you with a few choices, such as whether the Dock takes the taskbar's place.$\r$\n$\r$\nSearch opens with Alt+Space, or with Win+Alt+Space where another app holds that."
+!define MUI_FINISHPAGE_TEXT "It greets you with a few choices, such as whether the Dock takes the taskbar's place.$\r$\n$\r$\nSearch opens with Alt+Space. If another app holds that, it's Win+Alt+Space."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\tide.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Open TIDE"
 !insertmacro MUI_PAGE_FINISH
@@ -226,10 +227,10 @@ Function un.Choose
   !insertmacro MUI_HEADER_TEXT "Remove TIDE" "The Windows taskbar comes back, if TIDE put it away."
   nsDialogs::Create 1018
   Pop $0
-  ${NSD_CreateLabel} 0 6u 100% 24u "TIDE closes and is removed from this PC. FLOAT, if you have it, stays."
-  Pop $0
-  ${NSD_CreateCheckbox} 0 36u 100% 12u "Remove my TIDE settings too: the Dock's apps, quick keys and choices"
+  ${NSD_CreateCheckbox} 0 30u 100% 12u "Remove my TIDE settings too: the Dock's apps, quick keys and choices"
   Pop $KeepBox
+  ${NSD_CreateLabel} 0 6u 100% 16u "TIDE closes and is removed from this PC. FLOAT, if you have it, stays."
+  Pop $0
   nsDialogs::Show
 FunctionEnd
 
