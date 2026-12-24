@@ -25,7 +25,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
 use windows::Win32::System::Wmi::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SendMessageTimeoutW, SetTimer, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
 
 /// A cover's side, px: it's drawn smaller than this.
 pub const COVER: u32 = 128;
@@ -166,9 +166,36 @@ pub fn ask(a: Ask) {
     let _ = lock(to).send(a);
 }
 
+/// When staying awake ends, if it does.
+static AWAKE_UNTIL: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+static AWAKE_TIMER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Stay on for so many seconds.
+pub fn awake_for(secs: u32) {
+    keep_awake(true);
+    unsafe extern "system" fn over(_: HWND, _: u32, _: usize, _: u32) {
+        keep_awake(false);
+        crate::control::look_again();
+    }
+    let id = unsafe { SetTimer(None, 0, secs.saturating_mul(1000).min(0x7FFF_FFFF), Some(over)) };
+    AWAKE_TIMER.store(id, Ordering::Relaxed);
+    *lock(&AWAKE_UNTIL) = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(secs as u64));
+}
+
+/// How many more seconds it stays on, if that ends.
+pub fn awake_left() -> Option<u64> {
+    let until = (*lock(&AWAKE_UNTIL))?;
+    until.duration_since(std::time::SystemTime::now()).ok().map(|d| d.as_secs())
+}
+
 /// The PC and its screen stay on while this is on.
 pub fn keep_awake(on: bool) {
     AWAKE.store(on, Ordering::Relaxed);
+    *lock(&AWAKE_UNTIL) = None;
+    let timer = AWAKE_TIMER.swap(0, Ordering::Relaxed);
+    if timer != 0 {
+        unsafe { KillTimer(None, timer) };
+    }
     if !STAGED.load(Ordering::Relaxed) {
         // It lasts as long as the thread that asks: the caller is TIDE's
         // main one.

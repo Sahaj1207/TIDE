@@ -24,6 +24,7 @@ pub enum Do {
     Wifi(Option<bool>),
     Bluetooth(Option<bool>),
     Awake(bool),
+    AwakeFor(u32),
     PlayPause,
     Next,
     Previous,
@@ -92,6 +93,7 @@ pub fn key(act: &Do) -> String {
         Do::Volume(_) | Do::Louder(_) => "volume".into(),
         Do::Brightness(_) | Do::Brighter(_) => "brightness".into(),
         Do::Timer(..) => "timer".into(),
+        Do::Awake(_) | Do::AwakeFor(_) => "awake".into(),
         Do::Note(_) => "note".into(),
         Do::Type(t) => t.trim().to_string(),
         Do::Place(n) => format!("place{n}"),
@@ -291,6 +293,14 @@ fn said(typed: &str, s: &State) -> Option<Command> {
             let on = *to == "on";
             one(switch("Bluetooth", Some(!on)).0, "Devices", Sign::Bluetooth, Do::Bluetooth(Some(on)))
         }
+        ["keep" | "stay", "awake", rest @ ..] | ["awake" | "caffeine" | "caffeinate", rest @ ..] if !rest.is_empty() => {
+            if rest == ["off"] {
+                return one("Let This PC Sleep".into(), "Power", Sign::Cup, Do::Awake(false));
+            }
+            let (secs, used) = span(rest)?;
+            (used == rest.len()).then_some(())?;
+            one(format!("Keep Awake for {}", crate::timer::long(secs)), "Power", Sign::Cup, Do::AwakeFor(secs))
+        }
         ["timer" | "countdown", rest @ ..] => timer(rest, typed),
         [front @ .., "timer"] => timer(front, typed),
         _ => None,
@@ -434,7 +444,14 @@ pub fn run(act: Do, front: windows::Win32::Foundation::HWND, staged: bool) {
         Do::Brighter(by) => system::ask(Ask::Brightness((now.brightness.unwrap_or(0.5) + by as f32 / 100.0).clamp(0.0, 1.0))),
         Do::Wifi(to) => system::ask(Ask::Wifi(to.unwrap_or(now.wifi != Some(true)))),
         Do::Bluetooth(to) => system::ask(Ask::Bluetooth(to.unwrap_or(now.bluetooth != Some(true)))),
-        Do::Awake(on) => system::keep_awake(on),
+        Do::Awake(on) => {
+            system::keep_awake(on);
+            crate::control::look_again();
+        }
+        Do::AwakeFor(secs) => {
+            system::awake_for(secs);
+            crate::control::look_again();
+        }
         Do::PlayPause => system::ask(Ask::PlayPause),
         Do::Next => system::ask(Ask::Next),
         Do::Previous => system::ask(Ask::Previous),
@@ -492,6 +509,14 @@ mod tests {
         assert_eq!(first("left half"), Do::Place(snap::LEFT as u8));
         assert_eq!(first("dark mode"), Do::Dark(true));
         assert_eq!(first("mission control"), Do::Overview);
+        assert_eq!(first("left two thirds"), Do::Place(snap::LEFT_TWO_THIRDS as u8));
+        assert_eq!(first("lh"), Do::Place(snap::LEFT as u8));
+        assert_eq!(first("keep awake 2 hours"), Do::AwakeFor(7200));
+        assert_eq!(first("stay awake for 90 min"), Do::AwakeFor(5400));
+        assert_eq!(first("keep awake"), Do::Awake(true));
+        assert_eq!(first("awake off"), Do::Awake(false));
+        assert_eq!(first("note call the bank"), Do::Note("call the bank".into()));
+        assert_eq!(find("keep awake 2 hours", &state())[0].1.title, "Keep Awake for 2 hours");
     }
 
     #[test]

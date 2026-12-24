@@ -113,6 +113,11 @@ unsafe extern "system" fn rang(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
+/// "1 hour 30 minutes".
+pub fn long(secs: u32) -> String {
+    plural(&crate::commands::say(secs).to_lowercase())
+}
+
 /// "10 minute" -> "10 minutes".
 fn plural(said: &str) -> String {
     let words: Vec<&str> = said.split(' ').collect();

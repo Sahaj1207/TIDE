@@ -1,10 +1,24 @@
 # TIDE
 
-A Mac-style launcher for Windows, in the spirit of macOS 26's Spotlight. A
-sibling of [FLOAT](https://github.com/Sahaj1207/FLOAT): native Rust, no web
-view, drawn by Windows' own compositor, with FLOAT's Mac glass.
+The parts of a Mac, for Windows, in one light app: Search in the spirit of
+macOS 26's Spotlight, the Dock, the Menu Bar, Control Center and every window
+at a glance. A sibling of [FLOAT](https://github.com/Sahaj1207/FLOAT): native
+Rust, no web view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
-## Status: Search, the Dock and the Menu Bar
+What sets it apart:
+
+- **One app whose parts know each other.** Search runs all of it: "volume 40",
+  "left half", "dark mode", "timer 10 min tea" are done as they're typed.
+- **Live glass.** It bends and colours what's really behind it, as it moves.
+- **Measured, not guessed.** Sizes and timings come from a real MacBook.
+- **Light.** Under 100 MB for everything, nothing running while it's still.
+- **Private.** No account, no network. What you copy is kept in memory only,
+  and only if you ask.
+- **It replaces nothing.** Explorer stays; quit TIDE and Windows is as before.
+
+## What it does
+
+### Search
 
 - Alt+Space opens a capsule of Mac glass with a search field (Win+Alt+Space
   when another app holds Alt+Space). Esc clears, Esc again closes; clicking
@@ -40,6 +54,25 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   Explorer (Ctrl+Enter), Open With, Copy the file (Ctrl+C), Copy Path
   (Ctrl+Shift+C), Properties (Alt+Enter), Open in Terminal, Uninstall,
   Copy Answer, Open Calculator. Esc goes back to the results.
+- Four views on round glass buttons beside the empty bar, as in macOS 26
+  (Ctrl+1 to Ctrl+4, or Tab): Applications (all of them, as icons, the ones
+  used most first), Files (the latest first), Actions and Clipboard. Esc
+  goes back.
+- About 45 actions, found by name anywhere in Search or said outright:
+  window places ("left two thirds", "quarters"), every window, Control
+  Center, volume and brightness ("volume 40", "brightness 70"), mute, music,
+  dark mode, keep awake ("keep awake 2 hours"), screenshot, cast, Wi-Fi,
+  Bluetooth, notifications, the Recycle Bin, sleep, lock, restart and the
+  rest (those that end things ask first).
+- Quick keys: each action has a few letters that find it first ("lh"), and
+  Ctrl+K, Set Quick Key gives any app, page or action letters of your own.
+- Clipboard history, off until asked for: text, links, pictures and files
+  copied in the last 30 minutes, 8 hours or 7 days, in memory only. What
+  password managers mark as private is never kept. Enter pastes into the app
+  before, Shift+Enter without its fonts, Delete forgets it.
+- Timers: "timer 10 min tea" counts down in the Menu Bar and ends with a
+  banner and a sound. With FLOAT 3.3 or newer running, timers go to its
+  island, and "note call the bank" to its notes.
 - The field edits like a Mac text field: word moves and deletes with Ctrl,
   Shift to select, double-click a word, Ctrl+Z/Ctrl+Shift+Z in typing runs,
   cut/copy/paste, emoji kept whole, input methods placed at the caret.
@@ -114,11 +147,34 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   quit, new window, close, minimize, zoom, left and right half, its
   windows), and Go for File Explorer. Windows apps keep their own menus
   inside their windows, so only what truly works from outside is offered.
-- Wi-Fi or Ethernet, battery (with its percentage if wanted), search,
-  quick settings and the clock (date, seconds, 12 or 24 hours). The last
-  two open Windows' own panels (Win+A, Win+N).
+- Wi-Fi or Ethernet, battery (with its percentage if wanted), a running
+  timer, search, Control Center and the clock (date, seconds, 12 or 24
+  hours). The clock opens Windows' calendar and notifications.
 - With one menu open, pointing at another title opens that one. Arrows,
   Enter and Esc work in every menu.
+
+### Control Center
+
+- From the Menu Bar: separate pieces of glass as in macOS 26. Wi-Fi,
+  Bluetooth, dark mode, keep awake, screenshot and cast; brightness and sound
+  as sliders, with the choice of speakers; what's playing, with its picture
+  and buttons.
+
+### Windows
+
+- Every window at a glance (Ctrl+Win+Up, a screen corner, or Search): they
+  spread out from where they are, live, with their names; the desktops stand
+  along the top. Ctrl+Win+Down shows one app's windows.
+- Places: halves, quarters, thirds, two thirds, the middle, the whole screen,
+  or two windows side by side or one above the other, or four in quarters,
+  by Ctrl+Alt with arrows and letters, the Window menu or Search. With the Mac's even margins if wanted.
+
+### The welcome
+
+- The first time, TIDE says what there is and offers four choices: hide the
+  Windows taskbar, open at login, remember what's copied, and show in screen
+  recordings. Nothing changes before Start is pressed. "Welcome to TIDE" in
+  Search shows it again.
 
 ### TIDE Settings
 
@@ -135,9 +191,11 @@ works at once and is saved; Reset puts it all back.
   bounce, dots, minimizing into the app's icon.
 - Menu Bar: shown or not, date, seconds, 12 or 24 hours, battery
   percentage.
+- Windows: the keys and the corner that show every window, the keys for
+  places, margins.
 - Search: its shortcut (Alt+Space, Ctrl+Space, Win+Alt+Space or
   Ctrl+Alt+Space; if another app holds it, it says so and uses the next
-  free one), and whether files are found too.
+  free one), whether files are found too, and the clipboard history.
 
 ### Kept smooth
 
@@ -176,9 +234,18 @@ works at once and is saved; Reset puts it all back.
     cargo build --release
     target\release\tide.exe
 
+The setup program, `dist\TIDE-<version>-setup.exe`, for one user, without an
+administrator, with FLOAT as a choice (needs Python with Pillow, NSIS and
+FLOAT's own setup):
+
+    python setup\build.py --float path\to\FLOAT_3.3.0_x64-setup.exe
+
+It isn't signed, so Windows may say it doesn't know it the first time.
+`/S` installs quietly, `/S /FLOAT` with FLOAT too.
+
 Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 (stand-in desktop, so the glass shows in screenshots), `--bench N`,
-`--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`.
+`--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|tab|apps|files|commands|clipboard|...`, `--welcome`, `--quit` (waits until TIDE has gone).
 The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--dock-press N` (`-1` lets go), `--dock-bounce N`, `--dock-attention N`,
 `--dock-show N`, `--dock-menu N` (`-1`: the Dock's own),
@@ -188,7 +255,7 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--set NAME VALUE` changes a setting of a running TIDE: `size`, `magnify`,
 `peak`, `autohide`, `wait` (ms), `attention`, `bounce`, `dots`, `intoicon`,
 `menubar`, `percent`, `date`, `seconds`, `clock`, `glass`, `tint`, `motion`,
-`look`, `shortcut`, `files`; a number, on or off, or a choice's place in its
+`look`, `shortcut`, `files`, `clips`; a number, on or off, or a choice's place in its
 list from 0. Pictures of every Settings section without opening it:
 `cargo test pictures_of_settings -- --ignored`. The log is at
 `%LOCALAPPDATA%\TIDE\tide.log`.
@@ -217,6 +284,15 @@ list from 0. Pictures of every Settings section without opening it:
 - `src/kit.rs`: drawing tools the Dock, the menus and the Menu Bar share
 - `src/prefs.rs`: what can be set (unit-tested), kept in `%LOCALAPPDATA%\TIDE\prefs.tsv`
 - `src/login.rs`: opening at login, for the Dock's apps and TIDE itself
+- `src/commands.rs`: TIDE's own actions: what they're called, what's typed for them, doing them (unit-tested)
+- `src/clips.rs`: the clipboard history (unit-tested)
+- `src/timer.rs`, `src/banner.rs`: the timer and the banner at its end
+- `src/float.rs`: handing timers and notes to FLOAT (unit-tested)
+- `src/signs.rs`: the drawn icons of actions and views
+- `src/glass.rs`: a window of any number of glass pieces
+- `src/control.rs`, `src/system.rs`: Control Center, and what it turns and slides
+- `src/overview.rs`, `src/snap.rs`: every window at a glance, and window places (unit-tested)
+- `src/welcome.rs`: the first start's welcome
 - `src/power.rs`: sleep, lock, restart, shut down, log out
 - `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back
 - `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward

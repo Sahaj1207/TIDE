@@ -1654,6 +1654,9 @@ fn on_pick(p: Pick) {
 
 /// Windows asks first, as the Mac does.
 pub fn empty_bin() {
+    if crate::only_staged("empty the Recycle Bin") {
+        return;
+    }
     std::thread::spawn(|| unsafe {
         let _ = SHEmptyRecycleBinW(HWND(0), PCWSTR::null(), 0);
     });

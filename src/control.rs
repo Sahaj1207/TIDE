@@ -196,6 +196,16 @@ pub fn set_palette(palette: Palette) {
     });
 }
 
+/// Something it shows was changed from elsewhere.
+pub fn look_again() {
+    if is_open() {
+        with(|c| {
+            c.fade();
+            c.draw();
+        });
+    }
+}
+
 pub fn is_open() -> bool {
     with(|c| c.sheet.open).unwrap_or(false)
 }
@@ -510,7 +520,13 @@ impl Control {
                 Some(false) => "Off",
                 Some(true) => "On",
             };
-            let awake = if system::awake() { "On" } else { "Off" };
+            let awake = match system::awake_left() {
+                _ if !system::awake() => "Off".to_string(),
+                None => "On".into(),
+                Some(s) if s >= 3600 => format!("{} h {} min left", s / 3600, s / 60 % 60),
+                Some(s) => format!("{} min left", s / 60 + 1),
+            };
+            let awake = awake.as_str();
             for (n, (title, state)) in [("Wi-Fi", wifi), ("Bluetooth", bluetooth), ("Keep Awake", awake)].into_iter().enumerate() {
                 let y = row(n);
                 let (cx, cy) = (U / 2.0, y + U / 2.0);
@@ -867,10 +883,7 @@ fn act(s: Spot) {
         Spot::Bluetooth | Spot::BluetoothMore => away(&|| crate::launch("ms-settings:bluetooth".into())),
         Spot::Awake => {
             system::keep_awake(!system::awake());
-            with(|c| {
-                c.fade();
-                c.draw();
-            });
+            look_again();
         }
         Spot::Previous => system::ask(Ask::Previous),
         Spot::Play => system::ask(Ask::PlayPause),

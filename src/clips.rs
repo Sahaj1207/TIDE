@@ -571,6 +571,9 @@ fn text_bytes(s: &str) -> Vec<u8> {
 
 /// Put these on the clipboard, each format of the same thing.
 fn write(hwnd: HWND, all: &[(u32, Vec<u8>)]) -> bool {
+    if crate::only_staged("write to the clipboard") {
+        return true;
+    }
     let Some(_open) = Open::new(hwnd) else { return false };
     unsafe {
         EmptyClipboard();
@@ -599,6 +602,9 @@ pub fn put_file(hwnd: HWND, path: &str) -> bool {
 
 /// The text on the clipboard now.
 pub fn text_now(hwnd: HWND) -> Option<String> {
+    if crate::only_staged("read the clipboard") {
+        return None;
+    }
     let _open = Open::new(hwnd)?;
     has(CF_TEXT).then(|| bytes(CF_TEXT, usize::MAX).map(|b| utf16(&b))).flatten()
 }

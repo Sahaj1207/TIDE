@@ -50,6 +50,9 @@ pub fn set_tide(on: bool) {
 }
 
 fn put(file: std::path::PathBuf, target: &str, on: bool) {
+    if crate::only_staged("change what opens at login") {
+        return;
+    }
     if !on {
         if let Err(e) = std::fs::remove_file(&file) {
             crate::elog!("couldn't remove the login shortcut: {e}");

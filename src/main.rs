@@ -398,6 +398,15 @@ pub fn on_stage() -> bool {
     ON_STAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Asked by everything that opens, presses or changes something real. On the
+/// stage it's only noted, never done: a test can't reach the user's desktop.
+pub fn only_staged(what: &str) -> bool {
+    if on_stage() {
+        info!("stage: would {what}");
+    }
+    on_stage()
+}
+
 /// The PC's own values changed or came in: the actions' names follow.
 fn system_news() {
     with_app(|app| {
@@ -1717,6 +1726,9 @@ fn launch_with(target: String, params: String) {
 }
 
 fn launch_verb(verb: &'static str, target: String, params: String) {
+    if only_staged("open something") {
+        return;
+    }
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }

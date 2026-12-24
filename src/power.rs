@@ -19,10 +19,16 @@ pub enum End {
 }
 
 pub fn lock() {
+    if crate::only_staged("lock") {
+        return;
+    }
     unsafe { LockWorkStation() };
 }
 
 pub fn sleep() {
+    if crate::only_staged("sleep") {
+        return;
+    }
     allow();
     // Off this thread: it returns only once the PC wakes.
     std::thread::spawn(|| unsafe {
@@ -31,6 +37,9 @@ pub fn sleep() {
 }
 
 pub fn end(how: End) {
+    if crate::only_staged("end the session") {
+        return;
+    }
     let flags = match how {
         End::Restart => EWX_REBOOT,
         End::ShutDown => EWX_POWEROFF,

@@ -1049,6 +1049,9 @@ unsafe fn controls_icon(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, cx:
 /// Press Win+`key`, as Windows' own quick settings and notification centre
 /// open only that way (or from the taskbar).
 pub fn win_plus(key: VIRTUAL_KEY) {
+    if crate::only_staged("press Win and a key") {
+        return;
+    }
     let one = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },

@@ -204,6 +204,9 @@ fn guid(b: &[u8]) -> String {
 
 /// Press keys together, for what Windows only does that way.
 pub fn press(keys: &[VIRTUAL_KEY]) {
+    if crate::only_staged("press keys") {
+        return;
+    }
     let one = |vk: VIRTUAL_KEY, up: bool| {
         let far = matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN);
         let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };

@@ -70,6 +70,9 @@ fn quoted(s: &str) -> String {
 
 /// False: it isn't there to take it.
 fn tell(params: String) -> bool {
+    if crate::only_staged("tell FLOAT") {
+        return true;
+    }
     match program() {
         // A package's program can't just be started: Windows is asked to.
         Some((_, Some(id))) => {

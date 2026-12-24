@@ -403,11 +403,27 @@ impl Looker {
     }
 }
 
+/// Whether `w` may be moved, closed or brought forward: on the stage only
+/// TIDE's own and its test windows.
+fn may(w: HWND) -> bool {
+    if !crate::on_stage() || class_name(w) == "TIDE.Test" {
+        return true;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+fn only_may(wins: &[HWND]) -> Vec<HWND> {
+    wins.iter().copied().filter(|w| may(*w)).collect()
+}
+
 /// Bring an app forward, as clicking its icon in a Mac's Dock does: all its
 /// open windows come to the front, the most recent on top; if they're all
 /// minimized (or it's already in front with some minimized) one comes back.
 /// `wins` are front to back.
 pub fn bring_forward(wins: &[HWND]) {
+    let wins = &only_may(wins)[..];
     unsafe {
         let Some(&first) = wins.first() else { return };
         let open: Vec<HWND> = wins.iter().copied().filter(|w| !IsIconic(*w).as_bool()).collect();
@@ -467,6 +483,9 @@ pub fn is_minimized(hwnd: HWND) -> bool {
 
 /// Bring one window back, in front.
 pub fn restore(hwnd: HWND) {
+    if !may(hwnd) {
+        return;
+    }
     unsafe {
         if IsIconic(hwnd).as_bool() {
             ShowWindow(hwnd, SW_RESTORE);
@@ -479,6 +498,7 @@ pub fn restore(hwnd: HWND) {
 
 /// Every one of an app's windows open and in front.
 pub fn show_all(wins: &[HWND]) {
+    let wins = &only_may(wins)[..];
     unsafe {
         for &w in wins.iter().rev().filter(|w| IsIconic(**w).as_bool()) {
             ShowWindowAsync(w, SW_RESTORE);
@@ -489,14 +509,14 @@ pub fn show_all(wins: &[HWND]) {
 
 /// Put an app's windows away (the nearest Windows has to a Mac's Hide).
 pub fn minimize(wins: &[HWND]) {
-    for &w in wins {
+    for w in only_may(wins) {
         unsafe { ShowWindowAsync(w, SW_MINIMIZE) };
     }
 }
 
 /// Fill the screen, or go back to the size before (a Mac's Zoom).
 pub fn zoom(hwnd: HWND) {
-    if !has(hwnd, WS_MAXIMIZEBOX) {
+    if !may(hwnd) || !has(hwnd, WS_MAXIMIZEBOX) {
         return;
     }
     unsafe { ShowWindowAsync(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }) };
@@ -514,7 +534,7 @@ pub fn can_resize(hwnd: HWND) -> bool {
 /// Ask an app to quit by closing its windows, as clicking each one's close
 /// button does: it can still ask about unsaved work.
 pub fn quit(wins: &[HWND]) {
-    for &w in wins {
+    for w in only_may(wins) {
         unsafe { PostMessageW(w, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
