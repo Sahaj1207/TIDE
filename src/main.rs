@@ -1637,6 +1637,7 @@ impl Pump {
         let (o, p, h, at) = (on.clone(), pending.clone(), hwnd.0, shown.clone());
         std::thread::spawn(move || {
             drawing_thread();
+            let mut missed = 0u32;
             loop {
                 {
                     let (lock, wake) = &*o;
@@ -1652,7 +1653,11 @@ impl Pump {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
                 at.store(since.elapsed().as_micros() as u64, Ordering::Release);
-                if !p.swap(true, Ordering::AcqRel) {
+                // One that came while the window was busy with itself is never
+                // handled: another goes after it, or nothing would move again.
+                let waiting = p.swap(true, Ordering::AcqRel);
+                missed = if waiting { missed + 1 } else { 0 };
+                if missed % 12 == 0 {
                     unsafe {
                         PostMessageW(HWND(h), msg, WPARAM(0), LPARAM(0));
                     }

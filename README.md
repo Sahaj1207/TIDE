@@ -204,6 +204,12 @@ works at once and is saved; Reset puts it all back.
   the Dock never waits for it.
 - Asking what's open (every window and program about itself) is off the
   drawing thread too.
+- Icons and the list of apps are read by a helper, a second copy of TIDE
+  that's there while Search is open and a few seconds after. Windows keeps
+  every big icon in the program that asked for it, and loads other
+  companies' icon plug-ins into it: both leave with the helper, and a
+  plug-in that crashes can't take TIDE along.
+- A few seconds after Search closes, what it kept only to be quick goes.
 - Motion goes by when the display really showed each frame, not by when
   the thread got to it, and TIDE asks Windows not to slow it down as
   background work. Each run of motion logs its late frames.
@@ -220,7 +226,9 @@ works at once and is saved; Reset puts it all back.
 | Searching | under 1 ms per keystroke (157 apps, 50 Settings pages) |
 | Finding files | ~40 ms by name, then ~30 ms more by contents, off the window's thread |
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
-| Memory | ~73 MB with everything running, ~78 MB after using menus and Settings; 27 MB of it is the graphics driver |
+| Memory | ~90 MB with everything running, and back to it a few seconds after Search closes, whatever was looked at; 31 MB of it is the graphics driver |
+| The helper, while Search is open | a process of its own, gone 4 s after |
+| The program | 1.6 MB; the setup 4.9 MB with FLOAT in it |
 | Start, all of TIDE | ~380 ms; ~150 ms of it the Dock and the Menu Bar |
 | CPU, Dock hidden | ~0.2% of one core |
 | CPU, Dock out | under 1% of one core over a still desktop, more when things move behind it |
@@ -266,6 +274,7 @@ list from 0. Pictures of every Settings section without opening it:
 - `src/bar.rs`: the bar's visuals, text drawing, open/close animation
 - `src/text.rs`: the text field's editing (unit-tested)
 - `src/index.rs`: the Apps folder, Settings pages, icons, what was opened
+- `src/helper.rs`: the second copy that reads icons and the list of apps (unit-tested)
 - `src/files.rs`: files and folders from the Windows Search index
 - `src/preview.rs`: Quick Look's facts about a file, read off the window's thread
 - `src/actions.rs`: what Ctrl+K offers for each kind of result
