@@ -1008,11 +1008,13 @@ impl DockApp {
         let is_explorer = |pin: &Pin| pin.app.as_deref() == Some(tasks::EXPLORER_APP);
         match front {
             tasks::Front::App(w) => {
+                crate::widgets::front_changed(false);
                 if let Some(e) = self.entries.iter().find(|e| e.wins.contains(&w)) {
                     crate::menubar::set_front(crate::menubar::Front { name: e.pin.name.clone(), hwnd: w, wins: e.wins.clone(), open: open(&e.pin), explorer: is_explorer(&e.pin) });
                 }
             }
             tasks::Front::Desktop => {
+                crate::widgets::front_changed(true);
                 let e = self.entries.iter().find(|e| is_explorer(&e.pin));
                 crate::menubar::set_front(crate::menubar::Front { wins: e.map(|e| e.wins.clone()).unwrap_or_default(), ..Default::default() });
             }

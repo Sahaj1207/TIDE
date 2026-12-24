@@ -134,6 +134,8 @@ struct Facts {
     /// everyone on this one.
     synced: bool,
     shared: usize,
+    /// It has no battery to show.
+    plugged: bool,
 }
 
 /// What a slider's setting runs between.
@@ -201,7 +203,7 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             vec![
                 when(p.widgets, line("wclock", "Clock", switch("wclock"))),
                 when(p.widgets, line("wcalendar", "Calendar", switch("wcalendar"))),
-                when(p.widgets, line("wbattery", "Battery", switch("wbattery"))),
+                when(p.widgets && !f.plugged, line("wbattery", "Battery", switch("wbattery"))),
                 when(p.widgets, line("wmusic", "Now Playing", switch("wmusic"))),
                 when(p.widgets, line("wpc", "Processor, memory and disk", switch("wpc"))),
             ],
@@ -617,7 +619,7 @@ impl Window {
             None => {
                 let (overview_taken, snap_taken) = crate::keys_taken();
                 let (synced, shared) = if self.section == DESKTOP { crate::deskicons::facts() } else { (self.facts.synced, self.facts.shared) };
-                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken, yours: prefs::theme(prefs::YOURS).is_some(), synced, shared }
+                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken, yours: prefs::theme(prefs::YOURS).is_some(), synced, shared, plugged: crate::widgets::battery().is_none() }
             }
         };
     }

@@ -76,6 +76,7 @@ mod tasks;
 mod text;
 mod timer;
 mod welcome;
+mod widgets;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -377,6 +378,7 @@ fn repaint() {
     settings::set_palette(now);
     control::set_palette(now);
     overview::set_palette(now);
+    widgets::set_palette(now);
     restyle(&now);
     deskicons::follow();
 }
@@ -424,6 +426,9 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
     }
     if was.corner != p.corner {
         overview::set_corner(p.corner);
+    }
+    if was.widgets != p.widgets || was.widget != p.widget {
+        widgets::follow();
     }
     if was.desk_icons != p.desk_icons {
         deskicons::follow();
@@ -2249,6 +2254,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if with_app(|app| app.stage.is_none()).unwrap_or(false) {
                 repaint();
                 menubar::refresh_look();
+                widgets::wallpaper_changed();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2671,6 +2677,7 @@ fn main() -> windows::core::Result<()> {
                     snap::pretend(s.area);
                 }
                 overview::set_corner(prefs::get().corner);
+                widgets::start(&kit, dock_palette, dock_stage.clone());
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
                 deskicons::follow();
                 Ok(())

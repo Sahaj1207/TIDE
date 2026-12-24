@@ -12,6 +12,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{ComInterface, Interface, Result, BSTR, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Sessions, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
@@ -25,7 +26,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
 use windows::Win32::System::Wmi::*;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SendMessageTimeoutW, SetTimer, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, KillTimer, PostMessageW, SendMessageTimeoutW, SetTimer, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
 
 /// A cover's side, px: it's drawn smaller than this.
 pub const COVER: u32 = 128;
@@ -74,6 +75,8 @@ pub enum Ask {
     PlayPause,
     Next,
     Previous,
+    /// What's playing, now and whenever it changes.
+    Song,
     Dark(bool),
 }
 
@@ -81,8 +84,8 @@ static VALUES: Mutex<Option<Values>> = Mutex::new(None);
 static WORKER: OnceLock<Mutex<Sender<Ask>>> = OnceLock::new();
 static STAGED: AtomicBool = AtomicBool::new(false);
 static AWAKE: AtomicBool = AtomicBool::new(false);
-/// Who hears about news: a window and its message.
-static HEARS: Mutex<Option<(isize, u32)>> = Mutex::new(None);
+/// Who hears about news: windows and their messages.
+static HEARS: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
 
 /// Use made-up values, and touch nothing real.
 pub fn pretend() {
@@ -112,7 +115,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Tell this window when something changed.
 pub fn tell(hwnd: HWND, message: u32) {
-    *lock(&HEARS) = Some((hwnd.0, message));
+    let mut all = lock(&HEARS);
+    all.retain(|(h, _)| *h != hwnd.0 && unsafe { IsWindow(HWND(*h)).as_bool() });
+    all.push((hwnd.0, message));
 }
 
 pub fn values() -> Values {
@@ -127,8 +132,8 @@ fn assume(f: impl FnOnce(&mut Values)) {
 }
 
 fn news() {
-    if let Some((hwnd, message)) = *lock(&HEARS) {
-        unsafe { PostMessageW(HWND(hwnd), message, WPARAM(0), LPARAM(0)) };
+    for (hwnd, message) in lock(&HEARS).iter() {
+        unsafe { PostMessageW(HWND(*hwnd), *message, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -212,7 +217,7 @@ fn latest(waiting: Vec<Ask>) -> Vec<Ask> {
     let mut out: Vec<Ask> = Vec::new();
     for a in waiting {
         let same = |b: &Ask| std::mem::discriminant(b) == std::mem::discriminant(&a);
-        if matches!(a, Ask::Volume(_) | Ask::Brightness(_) | Ask::All | Ask::Quick) {
+        if matches!(a, Ask::Volume(_) | Ask::Brightness(_) | Ask::All | Ask::Quick | Ask::Song) {
             out.retain(|b| !same(b));
         }
         out.push(a);
@@ -229,6 +234,10 @@ struct Worker {
     cover: Option<std::sync::Arc<Vec<u8>>>,
     /// Brightness goes through the display's cable, not the laptop's panel.
     outside: bool,
+    /// Told when another player takes over.
+    hears: bool,
+    /// The player whose news we hear, and its two notices.
+    followed: Option<(Session, EventRegistrationToken, EventRegistrationToken)>,
 }
 
 fn work(from: Receiver<Ask>) {
@@ -260,7 +269,7 @@ fn name(a: &Ask) -> &'static str {
         Ask::Brightness(_) => "brightness",
         Ask::Wifi(_) => "Wi-Fi",
         Ask::Bluetooth(_) => "Bluetooth",
-        Ask::PlayPause | Ask::Next | Ask::Previous => "media",
+        Ask::PlayPause | Ask::Next | Ask::Previous | Ask::Song => "media",
         Ask::Dark(_) => "appearance",
     }
 }
@@ -287,6 +296,12 @@ impl Worker {
                 news();
                 let b = self.brightness();
                 change(|v| v.brightness = b);
+                Ok(())
+            }
+            Ask::Song => {
+                self.follow();
+                let song = self.song();
+                change(|v| v.song = song);
                 Ok(())
             }
             Ask::Quick => {
@@ -333,6 +348,36 @@ impl Worker {
             self.media = Sessions::RequestAsync().and_then(|r| r.get()).ok();
         }
         self.media.as_ref()?.GetCurrentSession().ok()
+    }
+
+    /// Hear of other songs, and of other players: each says so itself, so
+    /// nobody has to keep looking.
+    fn follow(&mut self) {
+        let now = self.session();
+        let Some(all) = self.media.clone() else { return };
+        if !self.hears {
+            self.hears = all.CurrentSessionChanged(&TypedEventHandler::new(|_, _| {
+                ask(Ask::Song);
+                Ok(())
+            })).is_ok();
+        }
+        if self.followed.as_ref().map(|f| &f.0) == now.as_ref() {
+            return;
+        }
+        if let Some((s, a, b)) = self.followed.take() {
+            let _ = (s.RemoveMediaPropertiesChanged(a), s.RemovePlaybackInfoChanged(b));
+        }
+        self.followed = now.and_then(|s| {
+            let a = s.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| {
+                ask(Ask::Song);
+                Ok(())
+            })).ok()?;
+            let b = s.PlaybackInfoChanged(&TypedEventHandler::new(|_, _| {
+                ask(Ask::Song);
+                Ok(())
+            })).ok()?;
+            Some((s, a, b))
+        });
     }
 
     fn media(&mut self, f: impl FnOnce(&Session) -> Result<bool>) -> Result<()> {
