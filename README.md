@@ -64,7 +64,8 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   while the Dock runs (it's set to hide itself, and kept out of sight).
   Its setting from before is written down and put back whenever TIDE
   quits, and at the next start if TIDE was stopped; `tide --taskbar show`
-  turns it off. Off unless asked for. At start the taskbar goes first, so
+  turns it off. Off unless asked for. If the Dock can't start, the
+  taskbar comes straight back. At start the taskbar goes first, so
   the Dock appears once, in its place.
 - First run keeps File Explorer, then the apps pinned to the taskbar, in
   the taskbar's order, then Settings. Open apps that aren't kept join
@@ -125,9 +126,13 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 | Searching | under 1 ms per keystroke (157 apps, 50 Settings pages) |
 | Finding files | ~40 ms by name, then ~30 ms more by contents, off the window's thread |
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
-| Memory | ~60-68 MB while the capture is warm (3 min after closing); 27 MB of it is the graphics driver |
-| Dock, start | ~60 ms, open apps found in ~9 ms |
-| Dock, CPU while still | under 1% of one core with other windows animating elsewhere |
+| Memory | ~71 MB with everything running, ~77 MB after using menus; 27 MB of it is the graphics driver |
+| Start, all of TIDE | ~600 ms; 120 ms of it the Dock and the Menu Bar |
+| CPU, Dock hidden | 0 over 8 s |
+| CPU, a menu open | ~1% of one core |
+| CPU, Dock out | 1-4% of one core, by how much moves behind it |
+| Menus | up in 50-100 ms, on Mac glass |
+| Quitting | under 1 s, with the taskbar back |
 
 ## Build and run
 
