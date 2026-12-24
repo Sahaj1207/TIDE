@@ -316,6 +316,30 @@ pub fn main_display() -> (RECT, f32) {
     (monitor, scale)
 }
 
+/// The Dock's window, or none.
+pub fn window() -> HWND {
+    with_dock(|d| d.hwnd).unwrap_or(HWND(0))
+}
+
+/// Something full screen is in front (a game, a film).
+pub fn full_screen() -> bool {
+    with_dock(|d| d.hidden).unwrap_or(false)
+}
+
+/// The front app's windows, minimized ones too.
+pub fn front_windows() -> Vec<HWND> {
+    let front = match tasks::front() {
+        tasks::Front::App(w) => w,
+        _ => return Vec::new(),
+    };
+    with_dock(|d| d.entries.iter().find(|e| e.wins.contains(&front)).map(|e| e.wins.clone())).flatten().unwrap_or_default()
+}
+
+/// How much of the screen's bottom it keeps for itself, px.
+pub fn room_kept() -> f32 {
+    with_dock(|d| if d.prefs.auto_hide || d.hidden { 0.0 } else { (dock::BOTTOM_GAP * 2.0 + d.dock.metrics().height) * d.scale }).unwrap_or(0.0)
+}
+
 /// Put windows away without showing them beside the divider.
 pub fn hide_windows(wins: &[HWND]) {
     with_dock(|d| d.put_away.extend(wins.iter().filter(|w| !tasks::is_minimized(**w)).map(|w| w.0)));
@@ -1407,7 +1431,7 @@ impl DockApp {
                     crate::launch(t);
                 }
             }
-            cmd::SHOW_ALL => tasks::show_all(&wins),
+            cmd::SHOW_ALL => return Some(After::Overview(wins)),
             cmd::HIDE => return Some(After::Hide(wins)),
             cmd::QUIT => tasks::quit(&wins),
             cmd::KEEP => {
@@ -1587,6 +1611,8 @@ impl DockApp {
 /// What's left to do after a menu's choice, once the Dock isn't in use.
 enum After {
     Hide(Vec<HWND>),
+    /// Only these windows, all at once.
+    Overview(Vec<HWND>),
     Settings,
     EmptyBin,
     QuitTide,
@@ -1619,6 +1645,7 @@ fn on_pick(p: Pick) {
     match with_dock(|d| d.picked(p)).flatten() {
         Some(After::Hide(wins)) => hide_windows(&wins),
         Some(After::Settings) => crate::settings::open(crate::settings::DOCK),
+        Some(After::Overview(w)) => crate::overview::open(Some(w)),
         // Windows asks first, as the Mac does.
         Some(After::EmptyBin) => {
             std::thread::spawn(|| unsafe {

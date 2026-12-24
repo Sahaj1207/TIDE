@@ -51,6 +51,7 @@ mod log;
 mod login;
 mod menu;
 mod menubar;
+mod overview;
 mod power;
 mod prefs;
 mod preview;
@@ -58,6 +59,7 @@ mod rank;
 mod screen;
 mod search;
 mod settings;
+mod snap;
 mod spring;
 mod stage;
 mod system;
@@ -102,6 +104,10 @@ const WM_FILES: u32 = WM_APP + 11;
 const WM_PREVIEW: u32 = WM_APP + 12;
 /// The display is about to show a new frame: move the glass on.
 const WM_FRAME: u32 = WM_APP + 13;
+/// Every window at once, or back.
+const WM_OVERVIEW: u32 = WM_APP + 14;
+/// The front window takes a place (`snap::SPOTS`).
+const WM_SNAP: u32 = WM_APP + 15;
 /// Clipboard formats for copying a file itself.
 const CF_HDROP: u32 = 15;
 /// The preview card's picture, logical px.
@@ -110,6 +116,10 @@ const CARD_ICON: f32 = 96.0;
 /// Apps installed since are found when the bar opens after this long.
 const REINDEX_AFTER_S: u64 = 5 * 60;
 const HOTKEY: i32 = 1;
+/// Every window, and the front app's.
+const OVERVIEW_KEYS: [i32; 2] = [2, 3];
+/// Left, right, up, down, Enter, Backspace: window places.
+const SNAP_KEYS: [i32; 6] = [10, 11, 12, 13, 14, 15];
 const BENCH_TIMER: usize = 2;
 /// Stops the capture once the bar has been closed for a while.
 const COOL_TIMER: usize = 3;
@@ -298,6 +308,7 @@ fn repaint() {
     menu::set_palette(now);
     settings::set_palette(now);
     control::set_palette(now);
+    overview::set_palette(now);
 }
 
 /// Use Mac glass where it's allowed and wanted, else Windows' own blur.
@@ -334,6 +345,14 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
             info!("shortcut {}", take_shortcut(hwnd));
         }
     }
+    if was.overview != p.overview || was.snap != p.snap {
+        if let Some((hwnd, false)) = with_app(|app| (app.hwnd, app.stage.is_some())) {
+            take_window_keys(hwnd);
+        }
+    }
+    if was.corner != p.corner {
+        overview::set_corner(p.corner);
+    }
 }
 
 /// The shortcut that opens Search now: its place in `prefs::SHORTCUT`, or
@@ -361,6 +380,64 @@ fn take_shortcut(hwnd: HWND) -> String {
         Some(i) if i == chosen => prefs::SHORTCUT[i].into(),
         Some(i) => format!("{} ({} is taken by another app)", prefs::SHORTCUT[i], prefs::SHORTCUT[chosen]),
         None => "none (all are taken; run tide.exe to open)".into(),
+    }
+}
+
+static TAKEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Another app has some of the overview's keys, or the window places'.
+fn keys_taken() -> (bool, bool) {
+    let t = TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+    (t & 1 != 0, t & 2 != 0)
+}
+
+/// Listen for the overview's and the window places' keys, as chosen.
+fn take_window_keys(hwnd: HWND) {
+    let p = prefs::get();
+    let mut taken = 0u8;
+    unsafe {
+        for id in OVERVIEW_KEYS.into_iter().chain(SNAP_KEYS) {
+            UnregisterHotKey(hwnd, id);
+        }
+        let with = match p.overview {
+            0 => Some(HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_WIN.0)),
+            1 => Some(MOD_CONTROL),
+            _ => None,
+        };
+        if let Some(m) = with {
+            for (id, vk) in OVERVIEW_KEYS.into_iter().zip([VK_UP, VK_DOWN]) {
+                if !RegisterHotKey(hwnd, id, m | MOD_NOREPEAT, vk.0 as u32).as_bool() {
+                    taken |= 1;
+                }
+            }
+        }
+        if p.snap {
+            for (id, vk) in SNAP_KEYS.into_iter().zip([VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN, VK_BACK]) {
+                if !RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0) | MOD_NOREPEAT, vk.0 as u32).as_bool() {
+                    taken |= 2;
+                }
+            }
+        }
+    }
+    TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
+    if taken != 0 {
+        info!("some window keys are taken by another app ({taken})");
+    }
+}
+
+/// A shortcut other than Search's was pressed.
+fn window_key(id: i32) {
+    use snap::Arrow;
+    match id {
+        2 => overview::toggle(),
+        3 => overview::toggle_app(),
+        10 => snap::arrow(Arrow::Left),
+        11 => snap::arrow(Arrow::Right),
+        12 => snap::arrow(Arrow::Up),
+        13 => snap::arrow(Arrow::Down),
+        14 => snap::to(snap::FILL),
+        15 => snap::to(snap::BACK),
+        _ => {}
     }
 }
 
@@ -1316,7 +1393,16 @@ fn get_clipboard(hwnd: HWND) -> Option<String> {
 /// Open a file, app (shell:AppsFolder\\id), Settings page or web address,
 /// off the window's thread (some take a moment to start).
 /// Every window at once.
-fn show_overview() {}
+fn show_overview() {
+    overview::open(None);
+}
+
+/// Close Search, if it's open.
+fn put_search_away() {
+    if let Some((hwnd, true)) = with_app(|app| (app.hwnd, app.state == State::Shown && app.stage.is_none())) {
+        unsafe { PostMessageW(hwnd, WM_CLOSE_BAR, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 fn launch(target: String) {
     launch_with(target, String::new());
@@ -1462,6 +1548,14 @@ fn handle_key(hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if wparam.0 as i32 != HOTKEY => {
+            window_key(wparam.0 as i32);
+            LRESULT(0)
+        }
+        WM_SNAP => {
+            snap::to(wparam.0);
+            LRESULT(0)
+        }
         WM_HOTKEY | WM_TOGGLE => {
             toggle(hwnd);
             LRESULT(0)
@@ -1470,6 +1564,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if with_app(|a| a.state) != Some(State::Shown) {
                 show(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_OVERVIEW => {
+            overview::toggle();
             LRESULT(0)
         }
         WM_CLOSE_BAR => {
@@ -1874,6 +1972,10 @@ fn send_to_running(args: &[String]) -> bool {
             if control.0 != 0 {
                 PostMessageW(control, control::WM_CONTROL_TOGGLE, WPARAM(0), LPARAM(0));
             }
+        } else if args.iter().any(|a| a == "--overview") {
+            post(hwnd, WM_OVERVIEW);
+        } else if let Some(n) = arg("--place") {
+            PostMessageW(hwnd, WM_SNAP, WPARAM(n.parse().unwrap_or(snap::BACK)), LPARAM(0));
         } else if let Some(name) = arg("--set") {
             let value = args.iter().position(|a| a == "--set").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
             let number = match value.as_str() {
@@ -2041,6 +2143,11 @@ fn main() -> windows::core::Result<()> {
                 dockwin::start(&kit, dock_palette, dock_stage.clone())?;
                 settings::start(&kit, dock_palette, dock_stage.clone());
                 control::start(&kit, dock_palette, dock_stage.clone())?;
+                overview::start(&kit, dock_palette, dock_stage.clone());
+                if let Some(s) = &dock_stage {
+                    snap::pretend(s.area);
+                }
+                overview::set_corner(prefs::get().corner);
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
                 Ok(())
             });
@@ -2064,7 +2171,12 @@ fn main() -> windows::core::Result<()> {
         }
 
         // The stage is only for pictures: it takes no shortcut.
-        let hotkey = if stage_mode { "none on the stage".into() } else { take_shortcut(hwnd) };
+        let hotkey = if stage_mode {
+            "none on the stage".into()
+        } else {
+            take_window_keys(hwnd);
+            take_shortcut(hwnd)
+        };
 
         if !stage_mode {
             let h = hwnd.0;

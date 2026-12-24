@@ -200,7 +200,10 @@ impl Sheet {
     /// Outside any borrow of the owner's, as it sends messages.
     pub fn take_keyboard(hwnd: HWND) {
         unsafe {
-            SetForegroundWindow(hwnd);
+            // Windows may refuse when no key or click of TIDE's led here.
+            if !SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, true);
+            }
             SetFocus(hwnd);
         }
     }

@@ -85,17 +85,57 @@ mod cmd {
     pub const CLOSE: u32 = 25;
     pub const MINIMIZE: u32 = 26;
     pub const ZOOM: u32 = 27;
-    pub const LEFT: u32 = 28;
-    pub const RIGHT: u32 = 29;
+    pub const OVERVIEW: u32 = 28;
     pub const ALL_FRONT: u32 = 30;
     pub const BATTERY: u32 = 40;
     pub const WIFI: u32 = 41;
     /// Yes to restarting, shutting down or logging out: + 100.
     pub const SURE: u32 = 100;
+    /// 150 on: window places (`snap::SPOTS`).
+    pub const PLACE: u32 = 150;
     /// 200 on: folders of the Go menu.
     pub const GO: u32 = 200;
     /// 300 on: the app's windows.
     pub const WINDOW: u32 = 300;
+}
+
+/// Window > Move & Resize, as a Mac has it.
+fn places(hwnd: HWND, staged: bool) -> Vec<Row> {
+    use crate::snap::*;
+    let can = staged || tasks::can_resize(hwnd);
+    let snap = crate::prefs::get().snap;
+    let one = |n: usize, title: &str, keys: &str| Row::pic(title, cmd::PLACE + n as u32, can || n == CENTER, if snap { keys } else { "" }, picture(n));
+    vec![
+        one(LEFT, "Left", "Ctrl+Alt+←"),
+        one(RIGHT, "Right", "Ctrl+Alt+→"),
+        one(TOP, "Top", "Ctrl+Alt+↑"),
+        one(BOTTOM, "Bottom", "Ctrl+Alt+↓"),
+        Row::Line,
+        one(TOP_LEFT, "Top Left", ""),
+        one(TOP_RIGHT, "Top Right", ""),
+        one(BOTTOM_LEFT, "Bottom Left", ""),
+        one(BOTTOM_RIGHT, "Bottom Right", ""),
+        Row::Line,
+        one(LEFT_THIRD, "Left Third", ""),
+        one(MIDDLE_THIRD, "Middle Third", ""),
+        one(RIGHT_THIRD, "Right Third", ""),
+        Row::Line,
+        one(FILL, "Fill", "Ctrl+Alt+Enter"),
+        one(CENTER, "Center", ""),
+        Row::Line,
+        one(SIDE_BY_SIDE, "Left & Right", ""),
+        one(STACKED, "Top & Bottom", ""),
+        one(QUARTERS, "Quarters", ""),
+        Row::Line,
+        Row::keyed("Return to Previous Size", cmd::PLACE + BACK as u32, if snap { "Ctrl+Alt+Bksp" } else { "" }),
+    ]
+}
+
+fn overview_keys() -> &'static str {
+    match crate::prefs::get().overview {
+        n @ (0 | 1) => crate::prefs::OVERVIEW[n as usize],
+        _ => "",
+    }
 }
 
 const FOLDERS: [(&str, &str); 8] = [
@@ -348,6 +388,11 @@ pub fn changed(was: Prefs, p: Prefs) {
     }
 }
 
+/// The bar's window, or none.
+pub fn window() -> HWND {
+    with(|b| b.hwnd).unwrap_or(HWND(0))
+}
+
 /// Something went full screen (or stopped).
 pub fn set_hidden(hidden: bool) {
     with(|b| {
@@ -512,6 +557,36 @@ fn battery() -> Option<Power> {
         return None;
     }
     Some(Power { percent: s.BatteryLifePercent, charging: s.ACLineStatus == 1 })
+}
+
+/// The desktop picture's file, if there is one.
+pub fn wallpaper_file() -> Option<String> {
+    let mut path = [0u16; 260];
+    let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, 260, Some(path.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.as_bool();
+    let end = path.iter().position(|c| *c == 0).unwrap_or(0);
+    (ok && end > 0).then(|| String::from_utf16_lossy(&path[..end]))
+}
+
+/// The desktop picture, no more than `most` px across: BGRA, and its size.
+pub fn wallpaper(file: &str, most: u32) -> Result<(Vec<u8>, u32, u32)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let file = wic.CreateDecoderFromFilename(&windows::core::HSTRING::from(file), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = file.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        let k = (most as f32 / w.max(1) as f32).min(1.0);
+        let (sw, sh) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+        let small = wic.CreateBitmapScaler()?;
+        small.Initialize(&frame, sw, sh, WICBitmapInterpolationModeLinear)?;
+        let rgb = wic.CreateFormatConverter()?;
+        rgb.Initialize(&small, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut px = vec![0u8; (sw * sh * 4) as usize];
+        rgb.CopyPixels(std::ptr::null(), sw * 4, &mut px)?;
+        Ok((px, sw, sh))
+    }
 }
 
 /// How bright the top of the wallpaper is, 0 to 1.
@@ -787,9 +862,9 @@ impl Bar {
                     on("Minimize", cmd::MINIMIZE, ""),
                     on("Zoom", cmd::ZOOM, "Win+↑"),
                     Row::Line,
-                    on("Left Half", cmd::LEFT, "Win+←"),
-                    on("Right Half", cmd::RIGHT, "Win+→"),
+                    if f.hwnd.0 != 0 || staged { Row::sub("Move & Resize", places(f.hwnd, staged)) } else { Row::off("Move & Resize") },
                     Row::Line,
+                    Row::keyed("Show All Windows", cmd::OVERVIEW, overview_keys()),
                     on("Bring All to Front", cmd::ALL_FRONT, ""),
                 ];
                 if !f.wins.is_empty() {
@@ -1053,14 +1128,14 @@ fn on_pick(p: Pick) {
         cmd::CLOSE => tasks::quit(&one),
         cmd::MINIMIZE => tasks::minimize(&one),
         cmd::ZOOM => tasks::zoom(f.hwnd),
-        cmd::LEFT => tasks::half(f.hwnd, false),
-        cmd::RIGHT => tasks::half(f.hwnd, true),
+        cmd::OVERVIEW => crate::overview::open(None),
         cmd::ALL_FRONT => tasks::bring_forward(&f.wins),
         id if id >= cmd::WINDOW => {
             if let Some(w) = f.wins.get((id - cmd::WINDOW) as usize) {
                 tasks::restore(*w);
             }
         }
+        id if (cmd::PLACE..cmd::GO).contains(&id) => crate::snap::put(f.hwnd, (id - cmd::PLACE) as usize),
         id if id >= cmd::GO => {
             if let Some((_, target)) = FOLDERS.get((id - cmd::GO) as usize) {
                 crate::launch(target.to_string());
@@ -1193,6 +1268,17 @@ mod tests {
         assert_eq!((arcs(0), arcs(1), arcs(3), arcs(5)), (0, 0, 1, 2));
         for n in [Net::Off, Net::Wired, Net::Wifi(0), Net::Wifi(2)] {
             assert_eq!(Net::from_code(n.code()), n);
+        }
+    }
+
+    #[test]
+    fn a_wallpaper_can_be_read_whole() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        if let Some(f) = wallpaper_file() {
+            let (px, w, h) = wallpaper(&f, 960).unwrap();
+            assert!(w <= 960 && px.len() == (w * h * 4) as usize);
         }
     }
 

@@ -55,6 +55,8 @@ const INDENT: f32 = 12.0;
 const CHECKED_INDENT: f32 = 24.0;
 /// Where text starts in a menu with check marks, from its left edge.
 pub const TEXT_X: f32 = PAD + CHECKED_INDENT;
+/// A small screen before a title.
+const PIC: (f32, f32) = (17.0, 13.0);
 const MIN_W: f32 = 150.0;
 const MAX_TEXT: f32 = 300.0;
 /// Between a menu and its submenu.
@@ -62,32 +64,40 @@ const SUB_GAP: f32 = 8.0;
 /// Around the panes, for their shadows.
 const MARGIN: f32 = 36.0;
 
+/// Parts of a screen: x, y, width, height, from 0 to 1.
+pub type Pic = Vec<(f32, f32, f32, f32)>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    Item { title: String, id: u32, checked: bool, enabled: bool, keys: String, sub: Vec<Row> },
+    Item { title: String, id: u32, checked: bool, enabled: bool, keys: String, sub: Vec<Row>, pic: Option<Pic> },
     Line,
     Title(String),
 }
 
 impl Row {
     pub fn item(title: impl Into<String>, id: u32) -> Row {
-        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: String::new(), sub: Vec::new() }
+        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: String::new(), sub: Vec::new(), pic: None }
     }
 
     pub fn check(title: impl Into<String>, id: u32, on: bool) -> Row {
-        Row::Item { title: title.into(), id, checked: on, enabled: true, keys: String::new(), sub: Vec::new() }
+        Row::Item { title: title.into(), id, checked: on, enabled: true, keys: String::new(), sub: Vec::new(), pic: None }
     }
 
     pub fn off(title: impl Into<String>) -> Row {
-        Row::Item { title: title.into(), id: 0, checked: false, enabled: false, keys: String::new(), sub: Vec::new() }
+        Row::Item { title: title.into(), id: 0, checked: false, enabled: false, keys: String::new(), sub: Vec::new(), pic: None }
     }
 
     pub fn keyed(title: impl Into<String>, id: u32, keys: &str) -> Row {
-        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: keys.into(), sub: Vec::new() }
+        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: keys.into(), sub: Vec::new(), pic: None }
+    }
+
+    /// With a small screen before it, these parts of it filled.
+    pub fn pic(title: impl Into<String>, id: u32, enabled: bool, keys: &str, pic: Pic) -> Row {
+        Row::Item { title: title.into(), id, checked: false, enabled, keys: keys.into(), sub: Vec::new(), pic: Some(pic) }
     }
 
     pub fn sub(title: impl Into<String>, rows: Vec<Row>) -> Row {
-        Row::Item { title: title.into(), id: 0, checked: false, enabled: true, keys: String::new(), sub: rows }
+        Row::Item { title: title.into(), id: 0, checked: false, enabled: true, keys: String::new(), sub: rows, pic: None }
     }
 
     fn height(&self) -> f32 {
@@ -660,7 +670,7 @@ impl Menu {
             for (n, (row, (y, h))) in p.rows.iter().zip(places(&p.rows)).enumerate() {
                 let (y, h) = ((y * s).round(), h * s);
                 match row {
-                    Row::Item { title, checked, enabled, keys, sub, .. } => {
+                    Row::Item { title, checked, enabled, keys, sub, pic, .. } => {
                         let chosen = p.hot == Some(n);
                         if chosen {
                             let rect = D2D_RECT_F { left: PAD * s, top: y, right: p.w - PAD * s, bottom: y + h };
@@ -679,6 +689,25 @@ impl Menu {
                             let (cx, cy) = ((PAD + 12.5) * s, y + h / 2.0);
                             dc.DrawLine(at(cx - 4.0 * s, cy + 0.2 * s), at(cx - 1.2 * s, cy + 3.4 * s), brush, pen, None);
                             dc.DrawLine(at(cx - 1.2 * s, cy + 3.4 * s), at(cx + 4.0 * s, cy - 3.8 * s), brush, pen, None);
+                        }
+                        if let Some(parts) = pic {
+                            let (w, h2) = (PIC.0 * s, PIC.1 * s);
+                            let (px, py) = (((PAD + 11.0) * s).round(), (y + (h - h2) / 2.0).round());
+                            let hair = 1.2 * s;
+                            let rect = D2D_RECT_F { left: px + hair / 2.0, top: py + hair / 2.0, right: px + w - hair / 2.0, bottom: py + h2 - hair / 2.0 };
+                            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 2.6 * s, radiusY: 2.6 * s }, brush, hair, None);
+                            let inset = 2.4 * s;
+                            let (iw, ih) = (w - 2.0 * inset, h2 - 2.0 * inset);
+                            let split = 0.5 * s;
+                            for (x, t, pw, ph) in parts {
+                                let part = D2D_RECT_F {
+                                    left: px + inset + x * iw + if *x > 0.0 { split } else { 0.0 },
+                                    top: py + inset + t * ih + if *t > 0.0 { split } else { 0.0 },
+                                    right: px + inset + (x + pw) * iw - if x + pw < 0.999 { split } else { 0.0 },
+                                    bottom: py + inset + (t + ph) * ih - if t + ph < 0.999 { split } else { 0.0 },
+                                };
+                                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: part, radiusX: 0.9 * s, radiusY: 0.9 * s }, brush);
+                            }
                         }
                         if !sub.is_empty() {
                             let (cx, cy) = (right - 1.0 * s, y + h / 2.0);
@@ -832,7 +861,9 @@ impl Menu {
 }
 
 fn indent(rows: &[Row]) -> f32 {
-    if rows.iter().any(|r| matches!(r, Row::Item { checked: true, .. })) {
+    if rows.iter().any(|r| matches!(r, Row::Item { pic: Some(_), .. })) {
+        PIC.0 + 19.0
+    } else if rows.iter().any(|r| matches!(r, Row::Item { checked: true, .. })) {
         CHECKED_INDENT
     } else {
         INDENT

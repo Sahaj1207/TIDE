@@ -42,6 +42,14 @@ pub struct Prefs {
     pub shortcut: u8,
     /// Search finds files too.
     pub files: bool,
+    /// See `OVERVIEW`.
+    pub overview: u8,
+    /// See `CORNER`.
+    pub corner: u8,
+    /// Ctrl+Alt+arrows move windows into place.
+    pub snap: bool,
+    /// Windows put in place keep a margin around them.
+    pub gaps: bool,
 }
 
 pub const SIZE: (f32, f32) = (32.0, 112.0);
@@ -56,9 +64,15 @@ pub const MOTION: [&str; 3] = ["Mac speed", "Faster", "Off"];
 pub const LOOK: [&str; 3] = ["Auto", "Light", "Dark"];
 pub const SHORTCUT: [&str; 4] = ["Alt+Space", "Ctrl+Space", "Win+Alt+Space", "Ctrl+Alt+Space"];
 
+/// The keys that show every window; with the down arrow, one app's.
+pub const OVERVIEW: [&str; 3] = ["Ctrl+Win+\u{2191}", "Ctrl+\u{2191}", "None"];
+/// The corner that does.
+pub const CORNER: [&str; 5] = ["Off", "Top left", "Top right", "Bottom left", "Bottom right"];
+
 /// Every setting's name, as in the file and `tide --set NAME VALUE`.
-pub const NAMES: [&str; 20] = [
+pub const NAMES: [&str; 24] = [
     "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
+    "overview", "corner", "snap", "gaps",
 ];
 
 impl Default for Prefs {
@@ -84,6 +98,10 @@ impl Default for Prefs {
             look: 0,
             shortcut: 0,
             files: true,
+            overview: 0,
+            corner: 0,
+            snap: true,
+            gaps: true,
         }
     }
 }
@@ -113,6 +131,10 @@ impl Prefs {
             "look" => self.look as f32,
             "shortcut" => self.shortcut as f32,
             "files" => b(self.files),
+            "overview" => self.overview as f32,
+            "corner" => self.corner as f32,
+            "snap" => b(self.snap),
+            "gaps" => b(self.gaps),
             _ => 0.0,
         }
     }
@@ -131,13 +153,15 @@ impl Prefs {
             "peak" => self.peak = within(PEAK),
             "wait" => self.wait = within(WAIT),
             "tint" => self.tint = within(TINT),
-            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" => {
+            "attention" | "clock" | "glass" | "motion" | "look" | "shortcut" | "overview" | "corner" => {
                 let (place, list): (&mut u8, &[&str]) = match name {
                     "attention" => (&mut self.attention, &ATTENTION),
                     "clock" => (&mut self.clock, &CLOCK),
                     "glass" => (&mut self.glass, &GLASS),
                     "motion" => (&mut self.motion, &MOTION),
                     "look" => (&mut self.look, &LOOK),
+                    "overview" => (&mut self.overview, &OVERVIEW),
+                    "corner" => (&mut self.corner, &CORNER),
                     _ => (&mut self.shortcut, &SHORTCUT),
                 };
                 match one_of(list) {
@@ -156,6 +180,8 @@ impl Prefs {
             "date" => self.date = on,
             "seconds" => self.seconds = on,
             "files" => self.files = on,
+            "snap" => self.snap = on,
+            "gaps" => self.gaps = on,
             _ => return false,
         }
         true

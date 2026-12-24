@@ -34,9 +34,11 @@ const SHADE_CLASS: PCWSTR = w!("TIDE.Shade");
 const WM_SETTINGS_FRAME: u32 = WM_APP + 60;
 
 /// The sections, by place.
-const SECTIONS: [&str; 4] = ["General", "Dock", "Menu Bar", "Search"];
+const SECTIONS: [&str; 5] = ["General", "Dock", "Menu Bar", "Windows", "Search"];
 pub const GENERAL: usize = 0;
 pub const DOCK: usize = 1;
+const MENU_BAR: usize = 2;
+const WINDOWS: usize = 3;
 
 // Sizes, points.
 const W: f32 = 700.0;
@@ -105,6 +107,9 @@ struct Facts {
     taskbar: bool,
     /// The shortcut that works now (`prefs::SHORTCUT`).
     shortcut: Option<u8>,
+    /// Another app has the keys for these.
+    overview_taken: bool,
+    snap_taken: bool,
 }
 
 /// What a slider's setting runs between.
@@ -168,7 +173,7 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
                 line("intoicon", "Minimize windows into their app’s icon", switch("intoicon")),
             ],
         ],
-        2 => vec![
+        MENU_BAR => vec![
             vec![line("menubar", "Show the Menu Bar", switch("menubar"))],
             vec![
                 when(p.menu_bar, line("date", "Show the date", switch("date"))),
@@ -177,6 +182,19 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             ],
             vec![when(p.menu_bar, line("percent", "Show battery percentage", switch("percent")))],
         ],
+        WINDOWS => {
+            let keys = match p.overview {
+                _ if f.overview_taken => "Another app has those keys. Choose others.",
+                0 => "Ctrl+Win+\u{2193} shows only the front app\u{2019}s windows.",
+                1 => "As on a Mac. Ctrl+\u{2193} shows only the front app\u{2019}s windows.",
+                _ => "It\u{2019}s in Control Center and Search too.",
+            };
+            let snap = if f.snap_taken { "Another app has some of those keys." } else { "Two arrows make a quarter. Enter fills, Backspace puts it back." };
+            vec![
+                vec![noted("overview", "See every window", keys, choice("overview", &prefs::OVERVIEW)), line("corner", "By moving the pointer into a corner", choice("corner", &prefs::CORNER))],
+                vec![noted("snap", "Move windows with Ctrl+Alt+arrows", snap, switch("snap")), line("gaps", "Leave a margin around moved windows", switch("gaps"))],
+            ]
+        }
         _ => {
             let note = match f.shortcut {
                 Some(n) if n == p.shortcut => "Opens Search from anywhere.".to_string(),
@@ -522,8 +540,11 @@ impl Window {
         self.prefs = prefs::get();
         // The stage shows no facts about this PC.
         self.facts = match self.stage {
-            Some(_) => Facts { login: false, taskbar: true, shortcut: Some(self.prefs.shortcut) },
-            None => Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut() },
+            Some(_) => Facts { login: false, taskbar: true, shortcut: Some(self.prefs.shortcut), ..Facts::default() },
+            None => {
+                let (overview_taken, snap_taken) = crate::keys_taken();
+                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken }
+            }
         };
     }
 
@@ -684,7 +705,13 @@ impl Window {
                     }
                 }
                 let (ix, iy) = (INSET + 16.0, y + (SECTION_H - 20.0) / 2.0);
-                let tile = ink([rgba(0.56, 0.56, 0.58, 1.0), rgba(0.10, 0.10, 0.11, 1.0), rgba(0.20, 0.47, 0.96, 1.0), rgba(0.45, 0.45, 0.48, 1.0)][i])?;
+                let tile = ink(match i {
+                    GENERAL => rgba(0.56, 0.56, 0.58, 1.0),
+                    DOCK => rgba(0.10, 0.10, 0.11, 1.0),
+                    MENU_BAR => rgba(0.20, 0.47, 0.96, 1.0),
+                    WINDOWS => rgba(0.36, 0.34, 0.90, 1.0),
+                    _ => rgba(0.45, 0.45, 0.48, 1.0),
+                })?;
                 dc.FillRoundedRectangle(&round(rect(ix, iy, 20.0, 20.0), 5.5), &tile);
                 if dark {
                     dc.DrawRoundedRectangle(&round(rect(ix, iy, 20.0, 20.0), 5.5), &hair, 1.0, None);
@@ -700,9 +727,14 @@ impl Window {
                         }
                         dc.DrawRoundedRectangle(&round(rect(ix + 4.5, iy + 3.5, 11.0, 6.5), 1.4), &white, 1.1 * s, None);
                     }
-                    2 => {
+                    MENU_BAR => {
                         dc.DrawRoundedRectangle(&round(rect(ix + 3.5, iy + 4.5, 13.0, 11.0), 2.4), &white, 1.2 * s, None);
                         dc.FillRoundedRectangle(&round(rect(ix + 3.5, iy + 4.5, 13.0, 3.6), 1.6), &white);
+                    }
+                    WINDOWS => {
+                        for (x, y, w, h) in [(3.2, 4.4, 7.8, 5.2), (12.2, 4.4, 4.6, 5.2), (3.2, 10.8, 4.6, 5.2), (9.0, 10.8, 7.8, 5.2)] {
+                            dc.FillRoundedRectangle(&round(rect(ix + x, iy + y, w, h), 1.3), &white);
+                        }
                     }
                     _ => {
                         let (cx, cy, r) = (ix + 8.8, iy + 8.8, 4.0);
@@ -1096,7 +1128,7 @@ mod tests {
         for dark in [false, true] {
             let mut w = make(&kit, Palette::new(dark, accent), None).unwrap();
             w.scale = 2.0;
-            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }) };
+            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }), overview_taken: dark, snap_taken: false };
             w.prefs = if dark { Prefs { magnify: false, glass: 1, ..Prefs::default() } } else { Prefs::default() };
             w.over_lights = dark;
             for i in 0..SECTIONS.len() {
