@@ -48,6 +48,7 @@ mod drag;
 mod files;
 mod float;
 mod glass;
+mod helper;
 mod index;
 mod kit;
 mod lens;
@@ -139,6 +140,9 @@ const BENCH_TIMER: usize = 2;
 const COOL_TIMER: usize = 3;
 /// Opens anyway if Mac glass is slow to arrive.
 const APPEAR_TIMER: usize = 4;
+/// What Search kept to be quick goes after this long closed.
+const TIDY_TIMER: usize = 5;
+const TIDY_MS: u32 = 3000;
 /// How long the capture stays ready after the bar closes, so reopening is
 /// instant. While the bar is hidden nothing is drawn.
 const KEEP_WARM_MS: u32 = 60 * 1000;
@@ -1348,6 +1352,8 @@ impl App {
         marks.mark("draw");
         unsafe {
             let _ = KillTimer(self.hwnd, COOL_TIMER);
+            let _ = KillTimer(self.hwnd, TIDY_TIMER);
+            helper::hold(true);
         }
         self.state = State::Shown;
         self.generation += 1;
@@ -1411,6 +1417,8 @@ impl App {
         self.state = State::Hidden;
         self.pump.run(false);
         let _ = self.bar.reset_motion();
+        unsafe { SetTimer(self.hwnd, TIDY_TIMER, TIDY_MS, None) };
+        helper::hold(false);
         if self.stage.is_none() && self.lens.is_some() {
             unsafe {
                 SetTimer(self.hwnd, COOL_TIMER, KEEP_WARM_MS, None);
@@ -1573,7 +1581,7 @@ impl App {
 }
 
 /// Private memory of this process, MB (for the log).
-fn memory_mb() -> f32 {
+pub fn memory_mb() -> f32 {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -2206,6 +2214,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             with_app(|app| app.cool_down());
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIDY_TIMER => {
+            let _ = KillTimer(hwnd, TIDY_TIMER);
+            with_app(|app| {
+                if app.state == State::Hidden {
+                    let before = memory_mb();
+                    app.bar.tidy();
+                    kit::tidy();
+                    info!("tidied: memory {:.1} MB, was {before:.1}", memory_mb());
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == APPEAR_TIMER => {
             with_app(|app| {
                 if app.waiting_for_glass {
@@ -2443,6 +2463,9 @@ fn send_to_running(args: &[String]) -> bool {
 fn main() -> windows::core::Result<()> {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--icons") {
+        helper::serve();
+    }
     if send_to_running(&args) {
         return Ok(());
     }
@@ -2488,7 +2511,8 @@ fn main() -> windows::core::Result<()> {
         info!("memory with window {:.1} MB", memory_mb());
         let device = lens::create_device()?;
         info!("memory with direct3d {:.1} MB", memory_mb());
-        let mut bar = bar::Bar::new(hwnd, palette(stage_mode.then_some(light)), &device)?;
+        let kit = kit::Kit::new(&device)?;
+        let mut bar = bar::Bar::new(hwnd, palette(stage_mode.then_some(light)), &kit)?;
         info!("memory with bar {:.1} MB", memory_mb());
         let mut lens_renderer = None;
         let mut stage: Option<stage::Stage> = None;
@@ -2519,7 +2543,6 @@ fn main() -> windows::core::Result<()> {
             width: st.width,
             height: st.height,
         }));
-        let dock_device = device.clone();
         let app = App {
             hwnd,
             bar,
@@ -2577,7 +2600,7 @@ fn main() -> windows::core::Result<()> {
         }
         if with_dock {
             let t = Instant::now();
-            let started = kit::Kit::new(&dock_device).and_then(|kit| {
+            let started = (|| -> windows::core::Result<()> {
                 menu::start(&kit, dock_palette, dock_stage.clone())?;
                 dockwin::start(&kit, dock_palette, dock_stage.clone())?;
                 settings::start(&kit, dock_palette, dock_stage.clone());
@@ -2591,7 +2614,7 @@ fn main() -> windows::core::Result<()> {
                 overview::set_corner(prefs::get().corner);
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
                 Ok(())
-            });
+            })();
             match started {
                 Ok(()) => {
                     if let Some(g) = going.as_mut() {

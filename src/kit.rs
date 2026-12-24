@@ -67,14 +67,48 @@ impl ShadowShape {
     }
 }
 
+thread_local! {
+    static D2D: std::cell::RefCell<Option<(ID3D11Device, ID2D1Device)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The one Direct2D device everything TIDE draws with: each has caches of
+/// its own, of letters, shapes and pictures.
+pub fn d2d(device: &ID3D11Device) -> Result<ID2D1Device> {
+    if let Some(d) = D2D.with(|d| d.borrow().as_ref().filter(|d| d.0 == *device).map(|d| d.1.clone())) {
+        return Ok(d);
+    }
+    let made = unsafe {
+        let dxgi: IDXGIDevice = device.cast()?;
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        factory.CreateDevice(&dxgi)?
+    };
+    D2D.with(|d| *d.borrow_mut() = Some((device.clone(), made.clone())));
+    Ok(made)
+}
+
+/// Give back what's kept only to draw the next picture sooner.
+pub fn tidy() {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    D2D.with(|d| {
+        if let Some((device, d2d)) = d.borrow().as_ref() {
+            unsafe {
+                d2d.ClearResources(0);
+                if let Ok(x) = device.cast::<IDXGIDevice3>() {
+                    x.Trim();
+                }
+                if let Ok(h) = GetProcessHeap() {
+                    HeapCompact(h, HEAP_FLAGS(0));
+                }
+            }
+        }
+    });
+}
+
 impl Kit {
     pub fn new(device: &ID3D11Device) -> Result<Kit> {
         let compositor = Compositor::new()?;
-        let d2d = unsafe {
-            let dxgi: IDXGIDevice = device.cast()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            factory.CreateDevice(&dxgi)?
-        };
+        let d2d = d2d(device)?;
         let graphics = unsafe { compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         Ok(Kit { compositor, graphics, dwrite, device: device.clone() })

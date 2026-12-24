@@ -34,11 +34,9 @@ use windows::UI::Composition::*;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// The bar: macOS 26's Spotlight field is a capsule about this size.
@@ -724,21 +722,16 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(hwnd: HWND, palette: Palette, device: &ID3D11Device) -> Result<Bar> {
-        let compositor = Compositor::new()?;
+    pub fn new(hwnd: HWND, palette: Palette, kit: &crate::kit::Kit) -> Result<Bar> {
+        // The same compositor and store of pictures as everything else.
+        let compositor = kit.compositor.clone();
         let target = unsafe { compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)? };
         let root = compositor.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
 
-        // Direct2D on the app's one Direct3D device, for text, icons and masks.
-        let d2d_device = unsafe {
-            let dxgi: IDXGIDevice = device.cast()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            factory.CreateDevice(&dxgi)?
-        };
-        let graphics = unsafe { compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d_device)? };
-        let factory: ID2D1Factory = unsafe { d2d_device.GetFactory()? };
+        let graphics = kit.graphics.clone();
+        let factory: ID2D1Factory = unsafe { crate::kit::d2d(&kit.device)?.GetFactory()? };
         let round = unsafe {
             factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() },
@@ -1381,6 +1374,13 @@ impl Bar {
             self.highlight.SetIsVisible(false)?;
         }
         Ok(())
+    }
+
+    /// Search has been closed a while: the big pictures of the views go.
+    pub fn tidy(&mut self) {
+        let row = (ICON * self.scale).round() as u32;
+        self.bitmaps.retain(|(_, size), _| *size == row);
+        self.icon_pixels.retain(|(_, size), _| *size == row);
     }
 
     /// An icon or picture arrived from the worker.

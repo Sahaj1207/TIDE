@@ -1,22 +1,19 @@
-﻿//! What TIDE can find: every app in Start (desktop and Store apps alike,
+//! What TIDE can find: every app in Start (desktop and Store apps alike,
 //! from Windows' own Apps folder), the Settings pages, plus what was used
 //! and with which search, so results learn the way Spotlight's do.
 //!
-//! A worker thread reads the Apps folder (about 100-300 ms, never on the
-//! window's thread) and loads app icons on request; it waits, costing
-//! nothing, the rest of the time.
+//! The Apps folder (about 100-300 ms) and the icons are read by a helper
+//! (`helper`), which is there only while there's something to read.
 
+use crate::helper;
 use crate::rank::{fold, Name};
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{ComInterface, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, DIBSECTION, HGDIOBJ};
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -82,86 +79,61 @@ pub struct Pixels {
     pub bgra: Vec<u8>,
 }
 
-enum Job {
-    Index,
-    Icon(Icon, u32),
-}
-
-/// The worker. Results arrive as window messages: `index_msg` with a
-/// `Box<Vec<Item>>` in lparam, `icon_msg` with a `Box<Pixels>`.
+/// Asks for the list and for icons. Results arrive as window messages:
+/// `index_msg` with a `Box<Vec<Item>>` in lparam, `icon_msg` with a
+/// `Box<Pixels>`.
 pub struct Worker {
-    jobs: Sender<Job>,
+    hwnd: HWND,
+    index_msg: u32,
+    icon_msg: u32,
 }
 
 impl Worker {
     pub fn start(hwnd: HWND, index_msg: u32, icon_msg: u32) -> Worker {
-        let (tx, rx) = channel();
-        let h = hwnd.0;
-        // Some icons take a while (a Store app's, most of all): the others
-        // needn't wait for them.
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..3 {
-            let rx = rx.clone();
-            std::thread::spawn(move || work(HWND(h), index_msg, icon_msg, rx));
-        }
-        let w = Worker { jobs: tx };
+        let w = Worker { hwnd, index_msg, icon_msg };
         w.reindex();
         w
     }
 
     /// A worker that only loads icons (the Dock's).
     pub fn icons_only(hwnd: HWND, icon_msg: u32) -> Worker {
-        let (tx, rx) = channel();
-        let h = hwnd.0;
-        std::thread::spawn(move || work(HWND(h), 0, icon_msg, Arc::new(Mutex::new(rx))));
-        Worker { jobs: tx }
+        Worker { hwnd, index_msg: 0, icon_msg }
     }
 
     pub fn reindex(&self) {
-        let _ = self.jobs.send(Job::Index);
+        helper::ask(helper::What::Apps, self.hwnd, self.index_msg);
     }
 
     pub fn icon(&self, icon: Icon, size: u32) {
-        let _ = self.jobs.send(Job::Icon(icon, size));
+        helper::ask(helper::What::Icon(icon, size), self.hwnd, self.icon_msg);
     }
 }
 
-fn work(hwnd: HWND, index_msg: u32, icon_msg: u32, jobs: Arc<Mutex<Receiver<Job>>>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    let next = || jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
-    while let Ok(job) = next() {
-        match job {
-            Job::Index => {
-                let t = std::time::Instant::now();
-                let mut items = apps();
-                let n = items.len();
-                items.extend(settings());
-                crate::info!("indexed {n} apps in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
-                let p = Box::into_raw(Box::new(items));
-                unsafe {
-                    if !PostMessageW(hwnd, index_msg, WPARAM(0), LPARAM(p as isize)).as_bool() {
-                        drop(Box::from_raw(p));
-                    }
-                }
-            }
-            Job::Icon(icon, size) => {
-                let t = std::time::Instant::now();
-                let bgra = load_icon(&icon, size).unwrap_or_default();
-                let ms = t.elapsed().as_secs_f32() * 1000.0;
-                if ms > 150.0 || bgra.is_empty() {
-                    crate::info!("icon: {} in {ms:.0} ms", if bgra.is_empty() { "none" } else { "slow" });
-                }
-                let p = Box::into_raw(Box::new(Pixels { icon, size, bgra }));
-                unsafe {
-                    if !PostMessageW(hwnd, icon_msg, WPARAM(0), LPARAM(p as isize)).as_bool() {
-                        drop(Box::from_raw(p));
-                    }
-                }
-            }
+/// An app as the Apps folder says it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Raw {
+    pub name: String,
+    pub target: String,
+    /// The program its Start shortcut runs, or nothing.
+    pub program: String,
+}
+
+/// Everything that can be found: the apps, with all the words they answer
+/// to, and the Settings pages.
+pub fn items(apps: Vec<Raw>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(apps.len() + 60);
+    for a in apps {
+        let mut names = vec![Name::new(&a.name)];
+        names.extend(aliases(&a.target).iter().map(|n| Name::new(n)));
+        // A Start shortcut's program ("Code" for Visual Studio Code, whose
+        // id doesn't say so).
+        if !a.program.is_empty() {
+            names.extend(aliases(&a.program).iter().map(|n| Name::new(n)));
         }
+        out.push(Item { name: a.name, kind: Kind::App, target: a.target, names, program: (!a.program.is_empty()).then_some(a.program) });
     }
+    out.extend(settings());
+    out
 }
 
 pub fn take_string(p: PWSTR) -> String {
@@ -231,8 +203,8 @@ fn link_target(item: &IShellItem) -> Option<String> {
 }
 
 /// Everything in Start, from Windows' Apps folder.
-fn apps() -> Vec<Item> {
-    let mut items: Vec<Item> = Vec::new();
+pub fn apps() -> Vec<Raw> {
+    let mut items: Vec<Raw> = Vec::new();
     unsafe {
         let Ok(folder) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return items };
         let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return items };
@@ -249,15 +221,7 @@ fn apps() -> Vec<Item> {
                 if name.is_empty() || is_noise(&name, &target) || !seen.insert(name.to_lowercase()) {
                     continue;
                 }
-                let mut names = vec![Name::new(&name)];
-                names.extend(aliases(&target).iter().map(|a| Name::new(a)));
-                // A Start shortcut's program ("Code" for Visual Studio Code,
-                // whose id doesn't say so).
-                let program = link_target(item);
-                if let Some(p) = &program {
-                    names.extend(aliases(p).iter().map(|a| Name::new(a)));
-                }
-                items.push(Item { name, kind: Kind::App, target, names, program });
+items.push(Raw { program: link_target(item).unwrap_or_default(), name, target });
             }
         }
     }
@@ -329,7 +293,7 @@ fn settings() -> Vec<Item> {
 }
 
 /// An icon's pixels, `size` px square, premultiplied BGRA.
-fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
+pub fn load_icon(icon: &Icon, size: u32) -> Option<Vec<u8>> {
     unsafe {
         let path = match icon {
             Icon::App(id) => format!("shell:AppsFolder\\{id}"),
