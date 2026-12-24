@@ -246,7 +246,7 @@ fn stand_in_picture() -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let b = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, &px).ok()?;
-        Some((to_png(&wic, &b.cast().ok()?).ok()?, w, h))
+        Some((to_png(&wic, &b.cast().ok()?, GUID_WICPixelFormat24bppBGR).ok()?, w, h))
     }
 }
 
@@ -460,7 +460,7 @@ fn read(hwnd: HWND) -> Option<What> {
             let b = wic.CreateBitmapFromHBITMAP(bitmap, HPALETTE(0), WICBitmapIgnoreAlpha).ok()?;
             let (mut w, mut h) = (0, 0);
             b.GetSize(&mut w, &mut h).ok()?;
-            let png = to_png(&wic, &b.cast().ok()?).ok()?;
+            let png = to_png(&wic, &b.cast().ok()?, GUID_WICPixelFormat24bppBGR).ok()?;
             return (png.len() <= MOST_PICTURE).then_some(What::Picture { png, w, h });
         }
     }
@@ -476,7 +476,7 @@ fn size_of_png(b: &[u8]) -> Option<(u32, u32)> {
     Some((n(16), n(20)))
 }
 
-unsafe fn to_png(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> windows::core::Result<Vec<u8>> {
+pub unsafe fn to_png(wic: &IWICImagingFactory, source: &IWICBitmapSource, kind: windows::core::GUID) -> windows::core::Result<Vec<u8>> {
     let stream = CreateStreamOnHGlobal(HGLOBAL(0), true)?;
     let coder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
     coder.Initialize(&stream, WICBitmapEncoderNoCache)?;
@@ -487,7 +487,7 @@ unsafe fn to_png(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> windows
     let (mut w, mut h) = (0, 0);
     source.GetSize(&mut w, &mut h)?;
     frame.SetSize(w, h)?;
-    let mut kind = GUID_WICPixelFormat24bppBGR;
+    let mut kind = kind;
     frame.SetPixelFormat(&mut kind)?;
     frame.WriteSource(source, std::ptr::null())?;
     frame.Commit()?;

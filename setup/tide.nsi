@@ -244,6 +244,10 @@ FunctionEnd
 Section "Uninstall"
   nsExec::Exec '"$INSTDIR\tide.exe" --quit'
   Pop $0
+  ; Shortcuts on the desktop get their own icons back while there's still a
+  ; TIDE to do it.
+  nsExec::Exec '"$INSTDIR\tide.exe" --desktop-icons off'
+  Pop $0
   StrCpy $1 0
   again:
     ClearErrors
@@ -264,6 +268,8 @@ Section "Uninstall"
     Delete "$LOCALAPPDATA\TIDE\*.tsv"
     Delete "$LOCALAPPDATA\TIDE\*.log"
     Delete "$LOCALAPPDATA\TIDE\welcome"
+    ; Pictures chosen for apps: TIDE's own copies.
+    RMDir /r "$LOCALAPPDATA\TIDE\icons"
     RMDir "$LOCALAPPDATA\TIDE"
   ${EndIf}
 SectionEnd

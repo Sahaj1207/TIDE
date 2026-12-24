@@ -42,6 +42,7 @@ mod calc;
 mod clips;
 mod commands;
 mod control;
+mod deskicons;
 mod dock;
 mod dockwin;
 mod drag;
@@ -377,6 +378,7 @@ fn repaint() {
     control::set_palette(now);
     overview::set_palette(now);
     restyle(&now);
+    deskicons::follow();
 }
 
 /// Use Mac glass where it's allowed and wanted, else Windows' own blur.
@@ -422,6 +424,9 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
     }
     if was.corner != p.corner {
         overview::set_corner(p.corner);
+    }
+    if was.desk_icons != p.desk_icons {
+        deskicons::follow();
     }
     if was.clips != p.clips {
         clips::set_on(p.clips != 0);
@@ -2015,6 +2020,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             menubar::quit();
             let bar = t.elapsed().as_millis();
             dockwin::quit();
+            deskicons::quit();
             info!("quit: Menu Bar {bar} ms, Dock and taskbar {} ms", t.elapsed().as_millis() - bar);
             PostQuitMessage(0);
             LRESULT(0)
@@ -2516,6 +2522,7 @@ fn main() -> windows::core::Result<()> {
         helper::serve();
     }
     taskbar::guard(&args);
+    deskicons::run(&args);
     if send_to_running(&args) {
         return Ok(());
     }
@@ -2665,6 +2672,7 @@ fn main() -> windows::core::Result<()> {
                 }
                 overview::set_corner(prefs::get().corner);
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
+                deskicons::follow();
                 Ok(())
             })();
             match started {

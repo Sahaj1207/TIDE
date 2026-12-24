@@ -130,6 +130,10 @@ struct Facts {
     snap_taken: bool,
     /// The user has a theme of their own.
     yours: bool,
+    /// The desktop syncs to other PCs, and so many of its shortcuts are for
+    /// everyone on this one.
+    synced: bool,
+    shared: usize,
 }
 
 /// What a slider's setting runs between.
@@ -183,7 +187,16 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             ],
         ],
         DESKTOP => vec![
-            vec![when(p.icons > 0, noted("deskicons", "Match the icons on the desktop", "Your app shortcuts take this style. Off puts yours back.", switch("deskicons")))],
+            vec![{
+                let note = match f.shared {
+                    _ if p.icons == 0 => "Choose an icon style in Appearance first.".to_string(),
+                    _ if f.synced && !p.desk_icons => "OneDrive syncs your desktop. On other PCs they\u{2019}d look blank.".to_string(),
+                    1 if p.desk_icons => "One shortcut is for everyone on this PC and stays as it is.".to_string(),
+                    n if n > 0 && p.desk_icons => format!("{n} shortcuts are for everyone on this PC and stay as they are."),
+                    _ => "Your app shortcuts take this style. Off puts yours back.".to_string(),
+                };
+                when(p.icons > 0, noted("deskicons", "Match the icons on the desktop", &note, switch("deskicons")))
+            }],
             vec![line("widgets", "Show widgets on the desktop", switch("widgets"))],
             vec![
                 when(p.widgets, line("wclock", "Clock", switch("wclock"))),
@@ -603,7 +616,8 @@ impl Window {
             Some(_) => Facts { login: false, taskbar: true, shortcut: Some(self.prefs.shortcut), yours: prefs::theme(prefs::YOURS).is_some(), ..Facts::default() },
             None => {
                 let (overview_taken, snap_taken) = crate::keys_taken();
-                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken, yours: prefs::theme(prefs::YOURS).is_some() }
+                let (synced, shared) = if self.section == DESKTOP { crate::deskicons::facts() } else { (self.facts.synced, self.facts.shared) };
+                Facts { login: login::tide_is_on(), taskbar: taskbar::wanted(), shortcut: crate::shortcut(), overview_taken, snap_taken, yours: prefs::theme(prefs::YOURS).is_some(), synced, shared }
             }
         };
     }
@@ -840,7 +854,9 @@ impl Window {
                         text(l.title, &plain, LEFT + PAD, y, 300.0, h, title)?;
                     } else {
                         text(l.title, &plain, LEFT + PAD, y + 6.0, 300.0, 22.0, title)?;
-                        text(&l.note, &small, LEFT + PAD, y + 26.0, 300.0, 18.0, &faint)?;
+                        // A switch leaves more room than a choice does.
+                        let room = if matches!(l.control, Control::Switch(_)) { 360.0 } else { 300.0 };
+                        text(&l.note, &small, LEFT + PAD, y + 26.0, room, 18.0, &faint)?;
                     }
                     let mid = y + h / 2.0;
                     let end = RIGHT - PAD;
@@ -1056,6 +1072,7 @@ impl Window {
         match self.at(x, y)? {
             Spot::Section(i) => {
                 self.section = i;
+                self.read();
                 self.knobs.clear();
                 self.draw();
                 None
@@ -1265,6 +1282,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let to = if key == VK_UP { w.section.saturating_sub(1) } else { (w.section + 1).min(SECTIONS.len() - 1) };
                     if to != w.section {
                         w.section = to;
+                        w.read();
                         w.knobs.clear();
                         w.draw();
                     }
@@ -1382,7 +1400,7 @@ mod tests {
         for dark in [false, true] {
             let mut w = make(&kit, Palette::new(dark, accent), None).unwrap();
             w.scale = 2.0;
-            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }), overview_taken: dark, snap_taken: false, yours: dark };
+            w.facts = Facts { login: false, taskbar: true, shortcut: Some(if dark { 2 } else { 0 }), overview_taken: dark, snap_taken: false, yours: dark, ..Facts::default() };
             w.prefs = if dark { Prefs { magnify: false, glass: 1, ..Prefs::default() } } else { Prefs::default() };
             w.over_lights = dark;
             for i in 0..SECTIONS.len() {
