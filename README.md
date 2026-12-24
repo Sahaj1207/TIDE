@@ -4,7 +4,7 @@ A Mac-style launcher for Windows, in the spirit of macOS 26's Spotlight. A
 sibling of [FLOAT](https://github.com/Sahaj1207/FLOAT): native Rust, no web
 view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
-## Status: phase 3 (Search and the Dock)
+## Status: Search, the Dock and the Menu Bar
 
 - Alt+Space opens a capsule of Mac glass with a search field (Win+Alt+Space
   when another app holds Alt+Space). Esc clears, Esc again closes; clicking
@@ -46,13 +46,16 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
 
 ### The Dock
 
-- A floating shelf of Mac glass along the bottom of the screen, on a
-  Mac's proportions at its default size: 64 pt icon squares edge to
-  edge, every icon put on Apple's icon grid (its picture 82% of the
-  square, centred, whatever margin Windows drew it with) so they all look
-  one size and the gaps are the icons' own margins, room under them for
-  the dots, a round slab and a faint shadow. It takes its own room, so
-  maximized windows reach down to its top and no further.
+- A floating shelf of Mac glass along the bottom of the screen, on the
+  proportions of a real MacBook's, measured from a recording
+  (`docs/mac-dock-research.md`): 64 pt icon squares 68.5 pt apart in an
+  83 pt slab, every icon put on Apple's icon grid (its picture 824/1024 of
+  the square, centred, whatever margin Windows drew it with). One setting,
+  the size, drives every other measure.
+- Hides until the pointer rests on the bottom edge for 0.19 s, then slides
+  in over 0.22 s with the icons already grown under the pointer, and goes
+  the moment the pointer leaves: the Mac's own timing. Windows get the
+  whole screen. With hiding off it keeps its own room instead.
 - Sized as on a MacBook of the same size: its points are a Mac's
   (macOS lays laptop screens out at about 5 points per mm; Windows at
   125% on a 16" laptop at 4.5), worked out from the display's real size,
@@ -67,9 +70,21 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   the taskbar's order, then Settings. Open apps that aren't kept join
   after them; a divider and the Recycle Bin close the row. Kept apps are
   saved in `%LOCALAPPDATA%\TIDE\dock.tsv`.
-- Magnification: icons under the pointer grow up to 1.5x, falling off
-  smoothly over the next two or three, and the glass widens on both sides
-  so the icon under the pointer stays under it. The name shows above it.
+- Magnification: the icon under the pointer grows 1.2x (up to 2x in the
+  settings), falling off as cos² over three and a half icons, and the
+  glass widens on both sides so the spot under the pointer stays put. The
+  name shows above it in a capsule with a tail.
+- Right-click an app for its windows, New Window, Options (Keep in Dock,
+  Open at Login, Show in File Explorer), Show All Windows, Hide and Quit.
+  Right-click the divider or the glass for the Dock's own menu: hiding,
+  magnification, Dock Settings. The Recycle Bin offers Open and Empty
+  (Windows asks first).
+- Drag an icon along the Dock to move it, or well clear of it to take it
+  off ("Remove" shows when letting go would). Dragging an open app that
+  isn't kept keeps it. Drag the divider up or down to resize the Dock.
+- Minimized windows sit beside the divider as small live pictures with
+  their app's badge; click one to bring it back. Or have them go into
+  their app's icon (Dock Settings). Windows put away with Hide don't show.
 - A dot under each open app. Clicking an open app brings its windows
   forward (or back from minimized); clicking one that isn't open starts it
   with the Mac's launch bounce until its window appears. Apps that ask for
@@ -78,6 +93,25 @@ view, drawn by Windows' own compositor, with FLOAT's Mac glass.
   open and close. Hidden while a game or video is full screen. The glass
   redraws only when the screen behind it changes, so it costs nothing
   while still.
+
+### The Menu Bar
+
+- Across the top, 28 pt as measured, with no background: the wallpaper
+  shows through and the text turns black or white by how bright it is up
+  there. It keeps its own room, and FLOAT's island hangs over it like a
+  MacBook's notch.
+- The TIDE menu (a Mac's Apple menu): About This PC, System Settings,
+  Microsoft Store, Dock & Menu Bar Settings, Windows' taskbar, Force Quit
+  (Task Manager), Sleep, Restart, Shut Down, Lock Screen, Log Out. The
+  last ones ask first.
+- The front app's name in bold with App, File and Window menus (hide,
+  quit, new window, close, minimize, zoom, left and right half, its
+  windows), and Go for File Explorer. Windows apps keep their own menus
+  inside their windows, so only what truly works from outside is offered.
+- Wi-Fi or Ethernet, battery, search, quick settings and the clock. The
+  last two open Windows' own panels (Win+A, Win+N).
+- With one menu open, pointing at another title opens that one. Arrows,
+  Enter and Esc work in every menu.
 
 ## Measured (this laptop, 125% scale)
 
@@ -105,7 +139,12 @@ Run `tide.exe` again to show or hide the bar. Test options: `--stage`
 `--files` (file results on the stage too), `--slow` (motion at an eighth of the speed), `--query "text"`, `--type "text"`, `--key esc|enter|up|down|...`, `--quit`.
 The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--dock-press N` (`-1` lets go), `--dock-bounce N`, `--dock-attention N`,
-`--no-dock` (Search alone). The log is at
+`--dock-show N`, `--dock-menu N` (`-1`: the Dock's own),
+`--dock-settings`, `--dock-resize N`, `--dock-lift N`, `--dock-carry N`,
+`--dock-away`, `--dock-drop`, `--autohide` (hiding on the stage),
+`--no-dock` (Search alone). The Menu Bar: `--bar-menu N`.
+`--set NAME VALUE` changes a setting of a running TIDE: `size`, `peak`,
+`magnify`, `autohide`, `intoicon`, `menubar`. The log is at
 `%LOCALAPPDATA%\TIDE\tide.log`.
 
 ## Layout
@@ -124,6 +163,13 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 - `src/lens.rs`, `src/lens.hlsl`: Mac glass, from FLOAT (to become a shared crate)
 - `src/dock.rs`: the Dock's visuals: magnification, labels, dots, bounces (unit-tested)
 - `src/dockwin.rs`: the Dock's window: screen room, clicks, what's open, launching
+- `src/drag.rs`: the icon under the pointer while it's dragged
+- `src/menu.rs`: glass menus and the settings panel (unit-tested)
+- `src/menubar.rs`: the Menu Bar
+- `src/kit.rs`: drawing tools the Dock, the menus and the Menu Bar share
+- `src/prefs.rs`: the settings, in `%LOCALAPPDATA%\TIDE\prefs.tsv`
+- `src/login.rs`: Open at Login
+- `src/power.rs`: sleep, lock, restart, shut down, log out
 - `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back
 - `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward
 - `src/stage.rs`: the stand-in desktop for testing

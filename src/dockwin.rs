@@ -24,11 +24,13 @@ use crate::tasks::{self, Pin, Win};
 use crate::{info, elog, lens, login, Pump};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::Graphics::Dwm::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::Graphics::Gdi::{CreateDCW, CreateRectRgn, DeleteDC, ScreenToClient, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, HMONITOR, HORZSIZE, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -38,6 +40,7 @@ use windows::Win32::UI::Shell::{SHAppBarMessage, SHEmptyRecycleBinW, SHQueryRecy
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS: PCWSTR = w!("TIDE.Dock");
+const BADGES: PCWSTR = w!("TIDE.Badges");
 const WM_DOCK_LENS: u32 = WM_APP + 30;
 const WM_DOCK_FRAME: u32 = WM_APP + 31;
 const WM_DOCK_ICON: u32 = WM_APP + 32;
@@ -107,6 +110,13 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_WINDOWREPLACED: usize = 13;
 
+/// A minimized window's picture, kept by Windows.
+struct Thumb {
+    id: isize,
+    /// Where it was last put.
+    at: Option<dock::Mini>,
+}
+
 /// An app on the Dock: kept or open, with its open windows.
 struct Entry {
     key: String,
@@ -171,6 +181,15 @@ struct DockApp {
     tracking: bool,
     /// Apps opened from the Dock and not yet showing a window.
     launching: Vec<(String, Instant)>,
+    /// Minimized windows shown beside the divider, oldest first.
+    minis: Vec<HWND>,
+    thumbs: HashMap<isize, Thumb>,
+    /// The click-through window above the Dock's, for their badges.
+    badges: Option<(HWND, DesktopWindowTarget)>,
+    /// Mac glass is on: TIDE's windows stay out of what it captures.
+    glass_ok: bool,
+    /// Put away with Hide: those don't show there, as on a Mac.
+    put_away: HashSet<isize>,
     /// Whose menu just closed, for its choice.
     last_menu: Option<String>,
     /// Where the tests' pretend pointer has dragged to.
@@ -267,6 +286,23 @@ fn energy_saver() -> bool {
     unsafe { GetSystemPowerStatus(&mut s).as_bool() && s.SystemStatusFlag == 1 }
 }
 
+/// The main display's place and px per Mac point.
+pub fn main_display() -> (RECT, f32) {
+    let (monitor, _, scale) = monitor_rects(primary());
+    (monitor, scale)
+}
+
+/// The Menu Bar is on in the settings.
+pub fn wants_menu_bar() -> bool {
+    with_dock(|d| d.prefs.menu_bar).unwrap_or(false)
+}
+
+/// Put windows away without showing them beside the divider.
+pub fn hide_windows(wins: &[HWND]) {
+    with_dock(|d| d.put_away.extend(wins.iter().filter(|w| !tasks::is_minimized(**w)).map(|w| w.0)));
+    tasks::minimize(wins);
+}
+
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_DOCK_BAR, uEdge: ABE_BOTTOM, ..Default::default() }
 }
@@ -326,6 +362,11 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             area: None,
             tracking: false,
             launching: Vec::new(),
+            minis: Vec::new(),
+            thumbs: HashMap::new(),
+            badges: None,
+            glass_ok: false,
+            put_away: HashSet::new(),
             last_menu: None,
             dragged: (0.0, 0.0),
             shell_msg,
@@ -352,6 +393,8 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             d.place();
             d.refresh();
         });
+        // The shell hook doesn't say when a window's minimized.
+        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if !RegisterShellHookWindow(hwnd).as_bool() {
             elog!("dock: no shell hook; open apps show when the pointer comes by");
         }
@@ -395,6 +438,10 @@ pub fn glass_allowed() {
         }
         if !lens::exclude_from_capture(&[d.hwnd], true) {
             return;
+        }
+        d.glass_ok = true;
+        if let Some((b, _)) = &d.badges {
+            lens::exclude_from_capture(&[*b], true);
         }
         if let Some(g) = &d.drag {
             lens::exclude_from_capture(&[g.hwnd()], true);
@@ -455,6 +502,9 @@ impl DockApp {
         self.window = RECT { left, top: bottom - height, right, bottom };
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, left, bottom - height, right - left, height, SWP_NOACTIVATE);
+            if let Some((b, _)) = &self.badges {
+                let _ = SetWindowPos(*b, HWND_TOPMOST, left, bottom - height, right - left, height, SWP_NOACTIVATE);
+            }
         }
         let _ = self.dock.layout((right - left) as f32, height as f32, s);
         self.area = None;
@@ -727,9 +777,17 @@ impl DockApp {
         }
         let mut tiles: Vec<TileInfo> = entries.iter().map(|e| TileInfo { key: e.key.clone(), kind: Kind::App, name: e.pin.name.clone(), icon: e.pin.icon(), running: !e.wins.is_empty() }).collect();
         tiles.push(TileInfo { key: "divider:trash".into(), kind: Kind::Divider, name: String::new(), icon: None, running: false });
+        self.find_minis(&wins);
+        for &w in &self.minis {
+            let app = entries.iter().find(|e| e.wins.contains(&w));
+            let name = if self.stage.is_some() { "Window".into() } else { tasks::title(w) };
+            tiles.push(TileInfo { key: mini_key(w), kind: Kind::Window, name, icon: app.and_then(|e| e.pin.icon()), running: false });
+        }
         tiles.push(TileInfo { key: "trash".into(), kind: Kind::App, name: "Recycle Bin".into(), icon: Some(Icon::Item(tasks::RECYCLE_BIN.into())), running: false });
         self.entries = entries;
         let _ = self.dock.set_tiles(tiles);
+        self.shape_minis();
+        self.tell_front();
         self.ask_icons();
         // The glass's room changed: clicks follow it once things settle.
         self.settle_region();
@@ -737,6 +795,125 @@ impl DockApp {
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         if ms > 8.0 {
             info!("dock: looked at {} windows in {ms:.1} ms", wins.len());
+        }
+    }
+
+    /// Which windows are minimized, in the order that happened.
+    fn find_minis(&mut self, wins: &[Win]) {
+        let down: Vec<HWND> = wins.iter().map(|w| w.hwnd).filter(|w| tasks::is_minimized(*w)).collect();
+        self.put_away.retain(|w| down.iter().any(|d| d.0 == *w));
+        let shown = |w: &HWND| {
+            // The stage's screenshots get shared: never a real window there.
+            let safe = self.stage.is_none() || tasks::class_name(*w) == "TIDE.Test";
+            safe && !self.prefs.into_icon && !self.put_away.contains(&w.0)
+        };
+        let now: Vec<HWND> = down.into_iter().filter(shown).collect();
+        self.minis.retain(|w| now.contains(w));
+        for w in now {
+            if !self.minis.contains(&w) {
+                self.minis.push(w);
+            }
+        }
+        if !self.minis.is_empty() && self.badges.is_none() {
+            if let Err(e) = self.make_badges() {
+                elog!("no badges for minimized windows: {}", e.message());
+            }
+        }
+        // Windows keeps the pictures; it draws them on the Dock's window.
+        let minis = &self.minis;
+        self.thumbs.retain(|w, t| {
+            let keep = minis.iter().any(|m| m.0 == *w);
+            if !keep {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(t.id);
+                }
+            }
+            keep
+        });
+        for w in &self.minis {
+            if !self.thumbs.contains_key(&w.0) {
+                if let Ok(id) = unsafe { DwmRegisterThumbnail(self.hwnd, *w) } {
+                    self.thumbs.insert(w.0, Thumb { id, at: None });
+                }
+            }
+        }
+    }
+
+    fn make_badges(&mut self) -> windows::core::Result<()> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(badges_proc), hInstance: instance.into(), lpszClassName: BADGES, ..Default::default() });
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
+            let r = self.window;
+            // Owned by the Dock's window: always just above it.
+            let hwnd = CreateWindowExW(ex, BADGES, w!("TIDE Badges"), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, self.hwnd, None, instance, None);
+            if hwnd.0 == 0 {
+                return Err(windows::core::Error::from_win32());
+            }
+            if self.glass_ok {
+                lens::exclude_from_capture(&[hwnd], true);
+            }
+            let target = self.kit.target(hwnd)?;
+            let root = self.kit.compositor.CreateContainerVisual()?;
+            target.SetRoot(&root)?;
+            self.dock.set_badges(root);
+            self.badges = Some((hwnd, target));
+            if !self.hidden {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            Ok(())
+        }
+    }
+
+    /// Tell the Dock each picture's shape. A window that was minimized
+    /// before it ever drew has none: its app's icon stands for it.
+    fn shape_minis(&mut self) {
+        for w in &self.minis {
+            let size = self.thumbs.get(&w.0).and_then(|t| unsafe { DwmQueryThumbnailSourceSize(t.id) }.ok());
+            let aspect = size.filter(|s| s.cx > 60 && s.cy > 60).map(|s| (s.cx as f32 / s.cy as f32).clamp(0.4, 3.0));
+            self.dock.set_aspect(&mini_key(*w), aspect);
+        }
+    }
+
+    /// Move the pictures to where their tiles are now.
+    fn place_minis(&mut self) {
+        for m in self.dock.minis() {
+            let Some(t) = m.key.strip_prefix("win:").and_then(|w| w.parse().ok()).and_then(|w: isize| self.thumbs.get_mut(&w)) else { continue };
+            if t.at.as_ref() == Some(m) {
+                continue;
+            }
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                rcDestination: RECT { left: m.left, top: m.top, right: m.right, bottom: m.bottom },
+                opacity: (m.opacity.clamp(0.0, 1.0) * 255.0) as u8,
+                fVisible: BOOL::from(m.opacity > 0.0),
+                ..Default::default()
+            };
+            let _ = unsafe { DwmUpdateThumbnailProperties(t.id, &props) };
+            t.at = Some(m.clone());
+        }
+    }
+
+    /// Tell the Menu Bar which app is in front. TIDE's own windows don't
+    /// count; the bare desktop is File Explorer's, as a Mac's is Finder's.
+    fn tell_front(&self) {
+        if self.stage.is_some() {
+            return;
+        }
+        let front = tasks::front();
+        let open = |pin: &Pin| if pin.app.as_deref() == Some(tasks::EXPLORER_APP) { Some("explorer.exe".into()) } else { pin.open_target() };
+        let is_explorer = |pin: &Pin| pin.app.as_deref() == Some(tasks::EXPLORER_APP);
+        match front {
+            tasks::Front::App(w) => {
+                if let Some(e) = self.entries.iter().find(|e| e.wins.contains(&w)) {
+                    crate::menubar::set_front(crate::menubar::Front { name: e.pin.name.clone(), hwnd: w, wins: e.wins.clone(), open: open(&e.pin), explorer: is_explorer(&e.pin) });
+                }
+            }
+            tasks::Front::Desktop => {
+                let e = self.entries.iter().find(|e| is_explorer(&e.pin));
+                crate::menubar::set_front(crate::menubar::Front { wins: e.map(|e| e.wins.clone()).unwrap_or_default(), ..Default::default() });
+            }
+            tasks::Front::Other => {}
         }
     }
 
@@ -770,6 +947,7 @@ impl DockApp {
         self.last_frame = now;
         let work = Instant::now();
         let moving = self.dock.step(dt).unwrap_or(false);
+        self.place_minis();
         self.render_glass();
         self.frame_work = self.frame_work.max(work.elapsed().as_secs_f32() * 1000.0);
         self.frames += 1;
@@ -806,7 +984,12 @@ impl DockApp {
             Hold::No => {}
         }
         if self.menu_for.is_some() {
-            return;
+            if menu::is_open() {
+                return;
+            }
+            // It closed without word: don't stay out for it.
+            self.menu_for = None;
+            self.dock.set_quiet(false);
         }
         if self.dock.gone() || !self.dock.is_out() && !self.dock.over(x, y) {
             // On the bottom edge: the Dock comes if it stays there.
@@ -1005,6 +1188,7 @@ impl DockApp {
         let rows = match key.as_deref() {
             None => self.dock_rows(),
             Some("trash") => vec![Row::item("Open", cmd::OPEN), Row::Line, if bin_is_empty() { Row::off("Empty Recycle Bin…") } else { Row::item("Empty Recycle Bin…", cmd::EMPTY) }],
+            Some(k) if k.starts_with("win:") => vec![Row::item("Open", cmd::OPEN), Row::Line, Row::item("Close", cmd::CLOSE)],
             Some(k) => self.app_rows(k)?,
         };
         self.menu_for = Some(key.unwrap_or_else(|| "dock".into()));
@@ -1141,6 +1325,14 @@ impl DockApp {
             }
             return None;
         }
+        if let Some(w) = self.minis.iter().find(|w| mini_key(**w) == key) {
+            match id {
+                cmd::OPEN => tasks::restore(*w),
+                cmd::CLOSE => tasks::quit(&[*w]),
+                _ => {}
+            }
+            return None;
+        }
         if id >= cmd::WINDOW {
             if let Some(w) = self.menu_wins.get((id - cmd::WINDOW) as usize) {
                 tasks::bring_forward(&[*w]);
@@ -1157,7 +1349,7 @@ impl DockApp {
                 }
             }
             cmd::SHOW_ALL => tasks::show_all(&wins),
-            cmd::HIDE => tasks::minimize(&wins),
+            cmd::HIDE => return Some(After::Hide(wins)),
             cmd::QUIT => tasks::quit(&wins),
             cmd::KEEP => {
                 if self.is_kept(&key) {
@@ -1187,6 +1379,9 @@ impl DockApp {
         if key == "trash" {
             crate::launch("shell:RecycleBinFolder".into());
             return;
+        }
+        if let Some(w) = self.minis.iter().find(|w| mini_key(**w) == key) {
+            return tasks::restore(*w);
         }
         let Some(e) = self.entries.iter().find(|e| e.key == key) else { return };
         if !e.wins.is_empty() {
@@ -1223,6 +1418,7 @@ impl DockApp {
             let key = e.key.clone();
             self.dock.landed(&key);
         }
+        self.tell_front();
         self.check_full_screen();
     }
 
@@ -1239,9 +1435,14 @@ impl DockApp {
             return;
         }
         self.hidden = hidden;
+        crate::menubar::set_hidden(hidden);
         info!("dock: {}", if hidden { "hidden for something full screen" } else { "back" });
         unsafe {
-            ShowWindow(self.hwnd, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            let how = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+            ShowWindow(self.hwnd, how);
+            if let Some((b, _)) = &self.badges {
+                ShowWindow(*b, how);
+            }
         }
         if hidden {
             if let Some(l) = self.lens.as_mut() {
@@ -1289,6 +1490,16 @@ impl DockApp {
                 self.dragged = (x, icons - 150.0 * self.scale);
                 self.drag_to(self.dragged.0, self.dragged.1);
             }
+            // Drag the divider up by n points (down if negative).
+            (13, _) => {
+                let i = (0..200).find(|&i| self.dock.key(i).is_some_and(|k| k.starts_with("divider"))).unwrap_or(0);
+                let x = self.dock.tile_px(i as f32);
+                self.press(x, icons);
+                for k in 1..=4 {
+                    self.pointer_moved(x, icons - n * self.scale * k as f32 / 4.0);
+                }
+                self.release(x, icons - n * self.scale);
+            }
             (11, _) => {
                 let (x, y) = self.dragged;
                 self.release(x, y);
@@ -1301,11 +1512,29 @@ impl DockApp {
 
 /// What's left to do after a menu's choice, once the Dock isn't in use.
 enum After {
+    Hide(Vec<HWND>),
     Settings,
     MenuBar(bool),
     Taskbar(bool),
     EmptyBin,
     QuitTide,
+}
+
+unsafe extern "system" fn badges_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn mini_key(w: HWND) -> String {
+    format!("win:{}", w.0)
+}
+
+/// A window was minimized or came back.
+unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object == OBJID_WINDOW.0 {
+        if let Some(dock) = with_dock(|d| d.hwnd) {
+            SetTimer(dock, REFRESH_TIMER, REFRESH_MS, None);
+        }
+    }
 }
 
 fn bin_is_empty() -> bool {
@@ -1316,6 +1545,7 @@ fn bin_is_empty() -> bool {
 /// The Dock's menus report here.
 fn on_pick(p: Pick) {
     match with_dock(|d| d.picked(p)).flatten() {
+        Some(After::Hide(wins)) => hide_windows(&wins),
         Some(After::Settings) => settings(),
         Some(After::MenuBar(on)) => crate::menubar::set_shown(on),
         Some(After::Taskbar(on)) => set_taskbar(on),

@@ -10,9 +10,10 @@
 use crate::index::{take_string, Icon, Item, Kind, SETTINGS_APP};
 use std::collections::HashMap;
 use windows::core::{ComInterface, GUID, HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::CLSIDFromString;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
@@ -133,7 +134,7 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -250,11 +251,53 @@ pub fn bring_forward(wins: &[HWND]) {
     }
 }
 
+/// What's in front.
+pub enum Front {
+    App(HWND),
+    /// The desktop itself, nothing open over it.
+    Desktop,
+    /// TIDE's own window, a system panel, or nothing.
+    Other,
+}
+
+pub fn front() -> Front {
+    unsafe {
+        let w = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if w.0 == 0 || pid == GetCurrentProcessId() {
+            return Front::Other;
+        }
+        match class_name(w).as_str() {
+            "Progman" | "WorkerW" => Front::Desktop,
+            _ if is_app_window(w) => Front::App(w),
+            _ => Front::Other,
+        }
+    }
+}
+
 /// A window's title.
 pub fn title(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Put away, with its button on the taskbar only.
+pub fn is_minimized(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// Bring one window back, in front.
+pub fn restore(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
+    }
 }
 
 /// Every one of an app's windows open and in front.
@@ -272,6 +315,37 @@ pub fn minimize(wins: &[HWND]) {
     for &w in wins {
         unsafe { ShowWindowAsync(w, SW_MINIMIZE) };
     }
+}
+
+/// Fill the screen, or go back to the size before (a Mac's Zoom).
+pub fn zoom(hwnd: HWND) {
+    unsafe { ShowWindowAsync(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }) };
+}
+
+/// Fill the left or right half of its display.
+pub fn half(hwnd: HWND, right: bool) {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        let (mut outer, mut seen) = (RECT::default(), RECT::default());
+        GetWindowRect(hwnd, &mut outer);
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut seen as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+            seen = outer;
+        }
+        let r = half_of(info.rcWork, right, outer, seen);
+        let _ = SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS);
+    }
+}
+
+/// Where a window goes to look like it fills half of `work`: its real edges
+/// (`outer`) reach past the ones it shows (`seen`).
+fn half_of(work: RECT, right: bool, outer: RECT, seen: RECT) -> RECT {
+    let middle = (work.left + work.right) / 2;
+    let (l, r) = if right { (middle, work.right) } else { (work.left, middle) };
+    RECT { left: l + outer.left - seen.left, top: work.top + outer.top - seen.top, right: r + outer.right - seen.right, bottom: work.bottom + outer.bottom - seen.bottom }
 }
 
 /// Ask an app to quit by closing its windows, as clicking each one's close
@@ -442,6 +516,15 @@ mod tests {
 
     fn win(aumid: Option<&str>, exe: Option<&str>) -> Win {
         Win { hwnd: HWND(1), aumid: aumid.map(String::from), exe: exe.map(String::from) }
+    }
+
+    #[test]
+    fn halves_meet_in_the_middle() {
+        let work = RECT { left: 0, top: 30, right: 1920, bottom: 1200 };
+        // Windows 11's unseen 7 px borders.
+        let (outer, seen) = (RECT { left: 93, top: 100, right: 507, bottom: 407 }, RECT { left: 100, top: 100, right: 500, bottom: 400 });
+        assert_eq!(half_of(work, false, outer, seen), RECT { left: -7, top: 30, right: 967, bottom: 1207 });
+        assert_eq!(half_of(work, true, outer, seen), RECT { left: 953, top: 30, right: 1927, bottom: 1207 });
     }
 
     #[test]

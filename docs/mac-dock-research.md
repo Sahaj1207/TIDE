@@ -47,6 +47,11 @@ The icon size is this Mac's setting. It may or may not be the factory default, b
 - It also slides out still magnified, with the label fading as it goes.
 - The often-quoted 0.5 s delay is not what this Mac does.
 
+### Menu bar
+
+- Its text is centred 13.7 and 14.0 pt from the top in two frames, so the bar is about 28 pt tall. The recording is small (2.7 pt per px), so this could be off by a point or two.
+- Found as the rows with the most change from left to right in the top strip, at 2.70 pt per recorded px.
+
 ### Not in the recording
 
 Launch and attention bounces, press darkening, magnification easing in on a Dock that is already showing, minimising, the right-click menu, dragging. The `defaults read com.apple.dock` command failed there, so the exact settings are unknown.

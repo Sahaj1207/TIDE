@@ -36,6 +36,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 /// Every icon's drawn part fills that, whatever margin Windows drew it
 /// with, so all look one size.
 const BODY: f32 = 824.0 / 1024.0;
+/// A minimized window's app badge, of the icon's size.
+const BADGE: f32 = 0.44;
 /// How many icons to each side the growing reaches.
 const REACH: f32 = 3.5;
 /// Under the glass, to the bottom of the screen (it floats, as macOS 26's).
@@ -204,6 +206,8 @@ struct Tile {
     /// What the icon shows now.
     shown: Shown,
     bounce: Option<Bounce>,
+    /// A minimized window's picture: its width over its height.
+    aspect: Option<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -212,6 +216,24 @@ enum Shown {
     Small(u32),
     Big(u32),
     Placeholder,
+}
+
+/// A minimized window's picture: its place, px in the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mini {
+    pub key: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub opacity: f32,
+}
+
+/// The largest box of `aspect` in the middle of a square: (left, top,
+/// width, height).
+fn inside_square(left: f32, top: f32, side: f32, aspect: f32) -> (f32, f32, f32, f32) {
+    let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
+    (left + (side - w) / 2.0, top + (side - h) / 2.0, w, h)
 }
 
 /// Where a tile is now, px in the window.
@@ -353,6 +375,9 @@ pub struct Dock {
     amount: Spring,
     slide: Slide,
     lifted: Option<Lift>,
+    minis: Vec<Mini>,
+    /// Above the windows' pictures, for their badges.
+    badges: Option<ContainerVisual>,
     /// No name shown (a menu is open).
     quiet: bool,
     pressed: Option<String>,
@@ -461,6 +486,8 @@ impl Dock {
             amount: Spring::new(AMOUNT.0, AMOUNT.1).fine(),
             slide: Slide { from: 1.0, to: 1.0, t: 0.0, len: 0.0 },
             lifted: None,
+            minis: Vec::new(),
+            badges: None,
             quiet: false,
             pressed: None,
             dirty: true,
@@ -786,7 +813,7 @@ impl Dock {
         press.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         press.SetIsVisible(false)?;
         icon.Children()?.InsertAtTop(&press)?;
-        self.icons.Children()?.InsertAtTop(&icon)?;
+        self.holder(info.kind).Children()?.InsertAtTop(&icon)?;
         let dot = c.CreateSpriteVisual()?;
         dot.SetBrush(&self.dot_brush)?;
         dot.SetIsVisible(info.running)?;
@@ -809,12 +836,38 @@ impl Dock {
             big: None,
             shown: Shown::Nothing,
             bounce: None,
+            aspect: None,
         })
     }
 
     fn drop_tile(&self, t: &Tile) -> Result<()> {
-        self.icons.Children()?.Remove(&t.icon)?;
+        self.holder(t.info.kind).Children()?.Remove(&t.icon)?;
         self.icons.Children()?.Remove(&t.dot)
+    }
+
+    /// A minimized window has a picture of this shape (width over height),
+    /// drawn by Windows where `minis` says; its app's icon becomes a badge.
+    pub fn set_aspect(&mut self, key: &str, aspect: Option<f32>) {
+        if let Some(t) = self.tiles.iter_mut().find(|t| t.info.key == key && t.aspect != aspect) {
+            t.aspect = aspect;
+            self.dirty = true;
+        }
+    }
+
+    /// Where minimized windows' badges go from now on: a window of the same
+    /// size above the Dock's, as Windows draws the pictures over all of it.
+    pub fn set_badges(&mut self, badges: ContainerVisual) {
+        self.badges = Some(badges);
+    }
+
+    /// What holds a tile's icon.
+    fn holder(&self, kind: Kind) -> &ContainerVisual {
+        self.badges.as_ref().filter(|_| kind == Kind::Window).unwrap_or(&self.icons)
+    }
+
+    /// Where the minimized windows' pictures are now.
+    pub fn minis(&self) -> &[Mini] {
+        &self.minis
     }
 
     /// Icon sizes in px: at rest and fully grown.
@@ -1180,10 +1233,15 @@ impl Dock {
         self.glass_rect = (gl, top, gw, gh);
         self.place_glass(gl, top, gw, gh, m.radius * s)?;
         self.whole.SetIsVisible(!self.gone() || self.calling())?;
+        if let Some(b) = &self.badges {
+            b.SetIsVisible(!self.gone())?;
+        }
 
         let (small, big) = self.icon_sizes();
         let base_bottom = top + (m.top + m.icon) * s;
         let mut spots = Vec::with_capacity(lay.len());
+        let mut minis = Vec::new();
+        let away = self.gone();
         let mut divider = 0;
         let mut hovered = None;
         let pointer_px = x0 + self.pointer * s;
@@ -1255,8 +1313,21 @@ impl Dock {
             let k = ((scale - 1.0) * 25.0 + (1.0 - presence) * 25.0).clamp(0.0, 1.0);
             let still = if t.shift.moving() || t.rise.moving() || self.slide.t < self.slide.len || t.bounce.is_some() { 1.0 } else { k };
             let snap = |v: f32| v.round() + (v - v.round()) * still;
-            t.icon.SetSize(Vector2 { X: size, Y: size })?;
-            t.icon.SetOffset(Vector3 { X: snap(ix), Y: snap(iy), Z: 0.0 })?;
+            let (mut px, mut at) = (size, (snap(ix), snap(iy)));
+            if let Some(aspect) = t.aspect {
+                // A window's picture on the icons' grid, its app's badge
+                // over the bottom right corner.
+                let body = size * BODY;
+                let edge = (size - body) / 2.0;
+                let (l, tp, w, h) = inside_square(at.0 + edge, at.1 + edge, body, aspect);
+                let shown = if away { 0.0 } else { presence.powf(0.5) * if self.pressed.as_deref() == Some(t.info.key.as_str()) { 0.6 } else { 1.0 } };
+                let (left, top) = (l.round() as i32, tp.round() as i32);
+                minis.push(Mini { key: t.info.key.clone(), left, top, right: left + w.round().max(1.0) as i32, bottom: top + h.round().max(1.0) as i32, opacity: shown });
+                px = (size * BADGE).round();
+                at = ((l + w - px * 0.72).round(), (tp + h - px * 0.72).round());
+            }
+            t.icon.SetSize(Vector2 { X: px, Y: px })?;
+            t.icon.SetOffset(Vector3 { X: at.0, Y: at.1, Z: 0.0 })?;
             t.icon.SetOpacity(if t.leaving { presence } else { presence.powf(0.5) })?;
             t.icon.SetIsVisible(has_picture)?;
             t.press.SetIsVisible(self.pressed.as_deref() == Some(t.info.key.as_str()))?;
@@ -1278,6 +1349,7 @@ impl Dock {
             extra.SetIsVisible(false)?;
         }
         self.spots = spots;
+        self.minis = minis;
         self.place_label(hovered, &m, top, here)
     }
 
@@ -1445,6 +1517,12 @@ mod tests {
         }
         // Between neighbours' centres when both are fully grown: 60.7 x 1.2 + 8.7.
         assert!((m.icon * 1.2 + (m.pitch - m.icon) - 81.5).abs() < 1.0);
+    }
+
+    #[test]
+    fn windows_pictures_keep_their_shape() {
+        assert_eq!(inside_square(10.0, 20.0, 60.0, 2.0), (10.0, 35.0, 60.0, 30.0));
+        assert_eq!(inside_square(0.0, 0.0, 60.0, 0.5), (15.0, 0.0, 30.0, 60.0));
     }
 
     #[test]

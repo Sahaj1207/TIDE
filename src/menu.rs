@@ -363,7 +363,11 @@ impl Menu {
         self.pending = None;
         self.dragging = None;
         self.picked = None;
-        self.previous = unsafe { GetForegroundWindow() };
+        // From one menu to the next: still where it was before the first.
+        let front = unsafe { GetForegroundWindow() };
+        if front != self.hwnd {
+            self.previous = front;
+        }
         let s = scale;
         let (ax, ay) = match anchor {
             Anchor::Above(x, y) | Anchor::Below(x, y) => (x, y),
@@ -553,6 +557,9 @@ impl Menu {
         let f = self.format(false)?;
         let mut widest = 0.0f32;
         for r in rows {
+            if let Row::Title(t) = r {
+                widest = widest.max(self.kit.text(t, &self.format(true)?, 2000.0, 50.0)?.1 + 10.0 * self.scale);
+            }
             if let Row::Item { title, keys, sub, .. } = r {
                 let mut w = self.kit.text(title, &f, 2000.0, 50.0)?.1.min(MAX_TEXT * self.scale);
                 if !keys.is_empty() {

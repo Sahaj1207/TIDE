@@ -21,6 +21,7 @@
 //!                        --dock-settings the settings, --dock-show N slides
 //!                        a hidden Dock in; --dock-lift N, --dock-carry N,
 //!                        --dock-away and --dock-drop drag an icon
+//!   tide --bar-menu N    open the menu of the Menu Bar's Nth item, for tests
 //!   tide --set NAME V    change a setting: size, peak (numbers), magnify,
 //!                        autohide, intoicon, menubar (on or off)
 //! Starting options:
@@ -48,6 +49,7 @@ mod log;
 mod login;
 mod menu;
 mod menubar;
+mod power;
 mod prefs;
 mod preview;
 mod rank;
@@ -240,6 +242,13 @@ fn ui_settings() -> (windows::UI::Color, bool) {
             (accent, motion)
         }
         Err(_) => (fallback, true),
+    }
+}
+
+/// Open the search bar, or close it.
+fn toggle_search() {
+    if let Some(hwnd) = with_app(|app| app.hwnd) {
+        post(hwnd, WM_TOGGLE);
     }
 }
 
@@ -1317,6 +1326,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
+            menubar::quit();
             dockwin::quit();
             PostQuitMessage(0);
             LRESULT(0)
@@ -1357,6 +1367,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if lens::available() && app.stage.is_none() {
                     dockwin::glass_allowed();
                     menu::glass_allowed();
+                    menubar::glass_allowed();
                 }
                 if lens::available() && app.stage.is_none() && app.lens.is_none() {
                     if lens::exclude_from_capture(&[app.hwnd], true) {
@@ -1539,6 +1550,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = app.bar.set_palette(palette(None));
                     dockwin::set_palette(palette(None));
                     menu::set_palette(palette(None));
+                    menubar::refresh_look();
                     if app.state == State::Shown {
                         app.redraw();
                     }
@@ -1643,6 +1655,7 @@ fn dock_test(args: &[String]) -> Option<(usize, f32)> {
             "--dock-away" => 10,
             "--dock-drop" => 11,
             "--dock-settings" => 12,
+            "--dock-resize" => 13,
             _ => continue,
         };
         return Some((what, num(i)));
@@ -1683,6 +1696,11 @@ fn send_to_running(args: &[String]) -> bool {
             let dock = FindWindowW(dockwin::CLASS, None);
             if dock.0 != 0 {
                 PostMessageW(dock, dockwin::WM_DOCK_TEST, WPARAM(what), LPARAM((n * 100.0).round() as isize));
+            }
+        } else if let Some(n) = arg("--bar-menu") {
+            let bar = FindWindowW(menubar::CLASS, None);
+            if bar.0 != 0 {
+                PostMessageW(bar, menubar::WM_BAR_TEST, WPARAM(n.parse().unwrap_or(0)), LPARAM(0));
             }
         } else if let Some(name) = arg("--set") {
             let value = args.iter().position(|a| a == "--set").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
@@ -1839,7 +1857,9 @@ fn main() -> windows::core::Result<()> {
             let t = Instant::now();
             let started = kit::Kit::new(&dock_device).and_then(|kit| {
                 menu::start(&kit, dock_palette, dock_stage.clone())?;
-                dockwin::start(&kit, dock_palette, dock_stage)
+                dockwin::start(&kit, dock_palette, dock_stage.clone())?;
+                menubar::start(&kit, dock_stage, dockwin::wants_menu_bar());
+                Ok(())
             });
             match started {
                 Ok(()) => info!("dock ready in {:.1} ms, memory {:.1} MB", t.elapsed().as_secs_f32() * 1000.0, memory_mb()),
