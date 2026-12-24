@@ -55,7 +55,7 @@ const CLOCK_TIMER: usize = 1;
 const ABN_POSCHANGED: usize = 1;
 
 /// Points.
-const HEIGHT: f32 = 28.0;
+pub const HEIGHT: f32 = 28.0;
 const TEXT: f32 = 13.0;
 /// Either side of a title; its highlight fills this.
 const PAD: f32 = 10.0;
@@ -143,7 +143,7 @@ enum Slot {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Net {
+pub enum Net {
     Off,
     /// Signal, 0 to 3 arcs beyond the dot.
     Wifi(u8),
@@ -852,7 +852,7 @@ unsafe fn waves(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, cx: f32, cy
 
 /// The Wi-Fi fan: a dot and two arcs, those out of reach faint. On a cable,
 /// two arrows; off, all faint.
-unsafe fn network_icon(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, faint: &ID2D1SolidColorBrush, cx: f32, cy: f32, s: f32, net: Net) -> Result<()> {
+pub unsafe fn network_icon(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, faint: &ID2D1SolidColorBrush, cx: f32, cy: f32, s: f32, net: Net) -> Result<()> {
     let p = |x: f32, y: f32| D2D_POINT_2F { x, y };
     if net == Net::Wired {
         // Two chevrons and dots, as macOS shows Ethernet.
@@ -940,7 +940,7 @@ unsafe fn controls_icon(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, cx:
 
 /// Press Win+`key`, as Windows' own quick settings and notification centre
 /// open only that way (or from the taskbar).
-fn win_plus(key: VIRTUAL_KEY) {
+pub fn win_plus(key: VIRTUAL_KEY) {
     let one = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
@@ -967,6 +967,7 @@ fn act(slot: Slot, pressed: bool) {
                 b.paint();
             });
         }
+        None if pressed && slot == Slot::Controls => crate::control::toggle(),
         None if pressed => {
             menu::close(true);
             if with(|b| b.stage.is_some()).unwrap_or(true) {
@@ -974,13 +975,27 @@ fn act(slot: Slot, pressed: bool) {
             }
             match slot {
                 Slot::Search => crate::toggle_search(),
-                Slot::Controls => win_plus(VK_A),
                 Slot::Clock => win_plus(VK_N),
                 _ => {}
             }
         }
         None => {}
     }
+}
+
+/// Control Center opened or closed: its button stays lit meanwhile.
+pub fn controls_open(on: bool) {
+    with(|b| {
+        if on || b.open == Some(Slot::Controls) {
+            b.open = on.then_some(Slot::Controls);
+            b.paint();
+        }
+    });
+}
+
+/// The middle of Control Center's button, desktop px across.
+pub fn controls_at() -> Option<i32> {
+    with(|b| b.slots.iter().find(|s| s.0 == Slot::Controls).map(|(_, x, w)| b.window.left + (x + w / 2.0) as i32)).flatten()
 }
 
 /// "Are you sure?", in the middle of the screen.
@@ -1068,6 +1083,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             // With one menu open, pointing at another title opens that one.
             let (x, _) = crate::mouse(lparam);
+            crate::control::warm();
             if menu::is_open() {
                 if let Some((slot, Some(open))) = with(|b| (b.slot_at(x), b.open)) {
                     if let Some(slot) = slot.filter(|s| *s != open) {

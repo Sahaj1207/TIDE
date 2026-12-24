@@ -19,8 +19,8 @@ cbuffer Lens : register(b0)
 {
     float2 origin;      // island window top-left in the capture, px
     float2 screenSize;  // capture size, px
-    float4 rects[3];    // per shape: centre x, centre y, half width, half height
-    float4 corners[3];  // per shape: top radius, bottom radius, corner power, on (0/1)
+    float4 rects[12];   // per shape: centre x, centre y, half width, half height
+    float4 corners[12]; // per shape: top radius, bottom radius, corner power
     float bevel;
     float refraction;
     float blurRadius;
@@ -32,6 +32,7 @@ cbuffer Lens : register(b0)
     float tint;         // the Glass tint setting: 0.1 clear to 0.9 dense
     float edgeLight;    // strength of the lit edge (0 = none)
     float merge;        // how far apart shapes still flow together, px
+    float count;        // how many shapes there are
 };
 
 Texture2D screen : register(t0);
@@ -73,14 +74,11 @@ float smoothUnion(float a, float b, float k)
 float distanceAt(float2 p)
 {
     float first = 1e6, second = 1e6;
-    [unroll] for (int i = 0; i < 3; i++)
+    [loop] for (int i = 0; i < (int)count; i++)
     {
-        if (corners[i].w > 0.5)
-        {
-            float d = shapeDistance(p, rects[i], corners[i]);
-            second = min(second, max(first, d));
-            first = min(first, d);
-        }
+        float d = shapeDistance(p, rects[i], corners[i]);
+        second = min(second, max(first, d));
+        first = min(first, d);
     }
     return smoothUnion(first, second, merge);
 }

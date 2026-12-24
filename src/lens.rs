@@ -83,14 +83,17 @@ pub struct LensShape {
     pub power: f32,
 }
 
+/// The most pieces one window's glass can have (as in lens.hlsl).
+pub const MOST: usize = 12;
+
 /// Mirrors `cbuffer Lens` in lens.hlsl.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Constants {
     origin: [f32; 2],
     screen_size: [f32; 2],
-    rects: [[f32; 4]; 3],
-    corners: [[f32; 4]; 3],
+    rects: [[f32; 4]; MOST],
+    corners: [[f32; 4]; MOST],
     bevel: f32,
     refraction: f32,
     blur_radius: f32,
@@ -102,7 +105,7 @@ struct Constants {
     tint: f32,
     edge_light: f32,
     merge: f32,
-    _pad: f32,
+    count: f32,
 }
 
 /// How far apart (logical px) two pieces still flow together. Pieces
@@ -469,11 +472,12 @@ impl Lens {
             tint: tone.tint.clamp(0.1, 0.9),
             edge_light: EDGE_LIGHT,
             merge: MERGE * scale,
+            count: shapes.len().min(MOST) as f32,
             ..Default::default()
         };
-        for (i, s) in shapes.iter().take(3).enumerate() {
+        for (i, s) in shapes.iter().take(MOST).enumerate() {
             c.rects[i] = [s.cx, s.cy, s.half_width, s.half_height];
-            c.corners[i] = [s.top_radius, s.bottom_radius, s.power, 1.0];
+            c.corners[i] = [s.top_radius, s.bottom_radius, s.power, 0.0];
         }
         let view = strip.view.clone();
         if let Err(e) = self.draw(width, height, &c, &view) {

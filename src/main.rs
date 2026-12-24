@@ -38,10 +38,12 @@
 mod actions;
 mod bar;
 mod calc;
+mod control;
 mod dock;
 mod dockwin;
 mod drag;
 mod files;
+mod glass;
 mod index;
 mod kit;
 mod lens;
@@ -58,6 +60,7 @@ mod search;
 mod settings;
 mod spring;
 mod stage;
+mod system;
 mod taskbar;
 mod tasks;
 mod text;
@@ -294,6 +297,7 @@ fn repaint() {
     dockwin::set_palette(now);
     menu::set_palette(now);
     settings::set_palette(now);
+    control::set_palette(now);
 }
 
 /// Use Mac glass where it's allowed and wanted, else Windows' own blur.
@@ -305,6 +309,7 @@ fn choose_glass() {
     dockwin::set_liquid(on);
     menu::set_liquid(on);
     menubar::set_liquid(on);
+    control::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
 
@@ -1310,6 +1315,9 @@ fn get_clipboard(hwnd: HWND) -> Option<String> {
 
 /// Open a file, app (shell:AppsFolder\\id), Settings page or web address,
 /// off the window's thread (some take a moment to start).
+/// Every window at once.
+fn show_overview() {}
+
 fn launch(target: String) {
     launch_with(target, String::new());
 }
@@ -1794,13 +1802,41 @@ fn dock_test(args: &[String]) -> Option<(usize, f32)> {
     None
 }
 
+/// The main window's name, so a stage and a real one can run together:
+/// with TIDE_ON_STAGE set, commands go to the stage.
+fn own_title() -> PCWSTR {
+    if std::env::var_os("TIDE_ON_STAGE").is_some() || std::env::args().any(|a| a == "--stage") { w!("TIDE stage copy") } else { w!("TIDE") }
+}
+
+fn running() -> HWND {
+    unsafe { FindWindowW(CLASS, own_title()) }
+}
+
+/// The window of this class that belongs to the same copy as `main`.
+fn window_of(main: HWND, class: PCWSTR) -> HWND {
+    unsafe {
+        let owner = |w: HWND| {
+            let mut id = 0;
+            GetWindowThreadProcessId(w, Some(&mut id));
+            id
+        };
+        let mut w = HWND(0);
+        loop {
+            w = FindWindowExW(None, w, class, None);
+            if w.0 == 0 || owner(w) == owner(main) {
+                return w;
+            }
+        }
+    }
+}
+
 /// Commands for a copy that's already running. True if one was sent.
 fn send_to_running(args: &[String]) -> bool {
     unsafe {
         let taskbar = args.iter().position(|a| a == "--taskbar").and_then(|i| args.get(i + 1)).map(|v| v == "hide");
-        let hwnd = FindWindowW(CLASS, None);
+        let hwnd = running();
         if let Some(hide) = taskbar {
-            let dock = FindWindowW(dockwin::CLASS, None);
+            let dock = window_of(hwnd, dockwin::CLASS);
             if dock.0 != 0 {
                 PostMessageW(dock, dockwin::WM_DOCK_TASKBAR, WPARAM(hide as usize), LPARAM(0));
             } else {
@@ -1824,14 +1860,19 @@ fn send_to_running(args: &[String]) -> bool {
                 PostMessageW(hwnd, WM_CHAR, WPARAM(unit as usize), LPARAM(0));
             }
         } else if let Some((what, n)) = dock_test(args) {
-            let dock = FindWindowW(dockwin::CLASS, None);
+            let dock = window_of(hwnd, dockwin::CLASS);
             if dock.0 != 0 {
                 PostMessageW(dock, dockwin::WM_DOCK_TEST, WPARAM(what), LPARAM((n * 100.0).round() as isize));
             }
         } else if let Some(n) = arg("--bar-menu") {
-            let bar = FindWindowW(menubar::CLASS, None);
+            let bar = window_of(hwnd, menubar::CLASS);
             if bar.0 != 0 {
                 PostMessageW(bar, menubar::WM_BAR_TEST, WPARAM(n.parse().unwrap_or(0)), LPARAM(0));
+            }
+        } else if args.iter().any(|a| a == "--control") {
+            let control = window_of(hwnd, control::CLASS);
+            if control.0 != 0 {
+                PostMessageW(control, control::WM_CONTROL_TOGGLE, WPARAM(0), LPARAM(0));
             }
         } else if let Some(name) = arg("--set") {
             let value = args.iter().position(|a| a == "--set").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
@@ -1840,7 +1881,7 @@ fn send_to_running(args: &[String]) -> bool {
                 "off" => Some(0.0),
                 v => v.parse::<f32>().ok(),
             };
-            let dock = FindWindowW(dockwin::CLASS, None);
+            let dock = window_of(hwnd, dockwin::CLASS);
             if let (Some(i), Some(v), true) = (prefs::NAMES.iter().position(|s| *s == name), number, dock.0 != 0) {
                 PostMessageW(dock, dockwin::WM_DOCK_SET, WPARAM(i), LPARAM((v * 100.0).round() as isize));
             }
@@ -1909,7 +1950,7 @@ fn main() -> windows::core::Result<()> {
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         });
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("TIDE"), WS_POPUP, 0, 0, 1, 1, None, None, instance, None);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, CLASS, own_title(), WS_POPUP, 0, 0, 1, 1, None, None, instance, None);
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, std::mem::size_of::<BOOL>() as u32);
         // No Windows fade on show/hide: the bar animates itself.
@@ -1999,6 +2040,7 @@ fn main() -> windows::core::Result<()> {
                 menu::start(&kit, dock_palette, dock_stage.clone())?;
                 dockwin::start(&kit, dock_palette, dock_stage.clone())?;
                 settings::start(&kit, dock_palette, dock_stage.clone());
+                control::start(&kit, dock_palette, dock_stage.clone())?;
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
                 Ok(())
             });
