@@ -186,7 +186,7 @@ const link=(f,q)=>root+"/f/"+f.i+"/"+encodeURIComponent(f.n)+"?p="+me+(q||"");
 function tile(f){
   const b=make("button");b.style.backgroundImage="url("+root+"/s/"+f.i+")";b.setAttribute("aria-label",f.n);
   if(isFilm(f.n))b.append(make("small","","Video"));
-  b.onclick=()=>look(f);return b;
+  b.onclick=()=>look(f.i);return b;
 }
 function entry(f){
   const r=make("div","row"),p=make("div","pic"),s=make("div","say"),a=make("a","get");
@@ -198,12 +198,13 @@ function entry(f){
 }
 /* All pictures side by side, to swipe through; only the near ones are loaded. */
 let strip=[],near=-1;
-function look(f){
+/* By number: the list is new each time something changes, the tiles aren't. */
+function look(i){
   strip=files.filter(x=>card.get(x.i)&&card.get(x.i).pic);near=-1;
   const g=$("figure");g.textContent="";
   for(const x of strip)g.append(make("div"));
   $("seen").classList.add("up");
-  const at=strip.indexOf(f);g.scrollLeft=at*g.clientWidth;turn(at);
+  const at=strip.findIndex(x=>x.i===i);g.scrollLeft=at*g.clientWidth;turn(at);
 }
 function turn(at){
   if(at===near||!strip[at])return;

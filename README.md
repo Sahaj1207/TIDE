@@ -13,10 +13,13 @@ What sets it apart:
 - **Measured, not guessed.** Sizes and timings come from a real MacBook.
 - **Light.** About 50 MB for everything with Frosted glass, nothing running
   while it's still.
-- **Private.** No account, no network. What you copy is kept in memory only,
-  and only if you ask.
+- **Private.** No account, and nothing goes to the internet. Only Phone Drop
+  uses the network: your own, and only while it's open. What you copy is kept
+  in memory only, and only if you ask.
 - **Yours to dress.** Six themes, four icon styles, any picture for any app,
   and widgets and desktop icons that match.
+- **Your phone belongs to it.** Phone Drop is AirDrop's ease between this PC
+  and any phone, with nothing to install on the phone.
 - **It replaces nothing.** Explorer stays; quit TIDE and Windows is as before.
 
 ## What it does
@@ -166,7 +169,7 @@ What sets it apart:
 ### Control Center
 
 - From the Menu Bar: separate pieces of glass as in macOS 26. Wi-Fi,
-  Bluetooth, dark mode, keep awake, screenshot and cast; brightness and sound
+  Bluetooth, dark mode, keep awake, screenshot, cast and Phone Drop; brightness and sound
   as sliders, with the choice of speakers; what's playing, with its picture
   and buttons.
 
@@ -187,6 +190,31 @@ What sets it apart:
   Alt with the key above Tab goes through one app's windows. In a game that
   has the whole screen, and in windows run as administrator, Alt+Tab stays
   Windows' own.
+
+### Phone Drop
+
+- Drop files on the Dock, or open Phone Drop from Search ("pd"), Control
+  Center or a file's actions (Ctrl+Shift+P). Scan the code with the phone's
+  camera and its browser opens a page: save what the PC offers, or send
+  photos, films and files to the PC's Downloads. iPhone and Android, nothing
+  to install, no account.
+- Files go straight across the Wi-Fi, never through the internet. One that's
+  cut off, by a locked phone or a lost connection, goes on where it stopped.
+  Dates are kept, and nothing is ever written over.
+- Several files go as one: what's on its way, how fast, how long, and Stop.
+  Closing the panel lets what's on its way arrive, then says so.
+- Photos open large on the phone, to swipe through and keep in Photos;
+  everything can be saved at once as a zip, made while it's sent.
+- It listens only while it's open, and each code works only until it's
+  closed. The first time, Windows asks an administrator to let phones reach
+  TIDE: a firewall rule for this program and devices on the same network
+  only, "TIDE Phone Drop" (it stays behind if TIDE is uninstalled, and lets
+  nothing in then).
+- The way across is plain HTTP: anything else would greet the phone with a
+  browser warning, as there's no certificate for a PC at home. What protects
+  it is the Wi-Fi's own encryption, so use it on networks you trust.
+- Not on the same Wi-Fi, or it keeps devices apart (hotels, offices)? The
+  phone's own hotspot does it.
 
 ### Quick Look
 
@@ -312,6 +340,8 @@ works at once and is saved; Reset puts it all back.
 | CPU, a menu open | 1-3% of one core with Liquid glass, ~0.5% with Frosted |
 | Dock sliding in | 13 frames, none or one of them late (over 26 ms) |
 | Menus | up in 45-100 ms on Liquid glass, ~20 ms on Frosted |
+| Phone Drop | open in ~4 ms (Frosted), listening in under 100 ms; ~4 MB more while 1 GB arrives |
+| Phone Drop's own limit | 260 MB/s in, 730 MB/s out, measured inside this PC: over Wi-Fi, the Wi-Fi decides |
 | Quitting | ~0.7 s, nearly all of it Explorer putting the taskbar back |
 
 ## Build and run
@@ -339,6 +369,10 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--no-dock` (Search alone). The Menu Bar: `--bar-menu N`. On the stage only:
 the app switcher, `--press next|back|done|cancel|...`, and Quick Look over the
 files of the folder named in `TIDE_STAGE_LOOK`, `--look N|all|next|back|close`.
+`--phone` opens or closes Phone Drop; on the stage it listens to this PC only
+(`TIDE_STAGE_PORT`), takes files into `TIDE_STAGE_INBOX`, offers those in
+`TIDE_STAGE_FILES` (`--phone 1`), and `--dock-files`, `--dock-files-drop`
+hold them over the Dock and let go.
 `--set NAME VALUE` changes a setting of a running TIDE: `size`, `magnify`,
 `peak`, `autohide`, `wait` (ms), `attention`, `bounce`, `dots`, `intoicon`,
 `menubar`, `percent`, `date`, `seconds`, `clock`, `glass`, `tint`, `motion`,
@@ -390,6 +424,11 @@ stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 - `src/look.rs`: Quick Look's window (unit-tested)
 - `src/chosen.rs`: what's selected in File Explorer or on the desktop (unit-tested)
 - `src/sight.rs`: turns a file into a picture, a page or words (unit-tested)
+- `src/phonedrop.rs`: Phone Drop's panel (unit-tested)
+- `src/beam.rs`, `src/beam.html`: what talks to the phone, and the page it shows (tested over a real connection)
+- `src/qr.rs`, `src/zip.rs`: the code to scan, and a zip made while it's sent (unit-tested)
+- `src/net.rs`: which network the phone can reach, and Windows' firewall
+- `src/drops.rs`: files dropped on TIDE's windows (tested)
 - `src/shade.rs`: the wallpaper's colour (unit-tested)
 - `src/welcome.rs`: the first start's welcome
 - `src/power.rs`: sleep, lock, restart, shut down, log out
