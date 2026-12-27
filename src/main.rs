@@ -49,6 +49,7 @@ mod drag;
 mod files;
 mod float;
 mod glass;
+mod guard;
 mod helper;
 mod index;
 mod kit;
@@ -123,6 +124,8 @@ const WM_AFTER: u32 = WM_APP + 16;
 const WM_CLIPS: u32 = WM_APP + 17;
 /// Show the welcome: wparam 1 at the first start.
 const WM_WELCOME: u32 = WM_APP + 18;
+/// The graphics card's driver was reset (lens.rs).
+const WM_GLASS_LOST: u32 = WM_APP + 19;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The PC's own values are looked at again after this long.
 const VALUES_AFTER_S: u64 = 20;
@@ -145,6 +148,8 @@ const COOL_TIMER: usize = 3;
 const APPEAR_TIMER: usize = 4;
 /// What Search kept to be quick goes after this long closed.
 const TIDY_TIMER: usize = 5;
+/// Mac glass tries again after a driver reset.
+const GLASS_TIMER: usize = 6;
 const TIDY_MS: u32 = 3000;
 /// How long the capture stays ready after the bar closes, so reopening is
 /// instant. While the bar is hidden nothing is drawn.
@@ -181,8 +186,8 @@ struct App {
     hwnd: HWND,
     bar: bar::Bar,
     lens: Option<lens::Lens>,
-    /// The one Direct3D device, shared by the text and the glass.
-    device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    /// What everything but the glass is drawn with.
+    kit: kit::Kit,
     field: text::Field,
     state: State,
     generation: usize,
@@ -307,7 +312,7 @@ fn toggle_search() {
 fn end() -> ! {
     use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     unsafe {
-        TerminateProcess(GetCurrentProcess(), 0);
+        TerminateProcess(GetCurrentProcess(), guard::exit_code());
     }
     std::process::abort()
 }
@@ -317,6 +322,13 @@ fn quit() {
     if let Some(hwnd) = with_app(|app| app.hwnd) {
         post(hwnd, WM_QUIT_TIDE);
     }
+}
+
+/// Quit, and have the guard start TIDE again.
+fn start_afresh(why: &str) {
+    elog!("TIDE starts again: {why}");
+    guard::ask_again();
+    quit();
 }
 
 /// The colour the user chose, or Windows' accent.
@@ -386,10 +398,11 @@ fn repaint() {
 
 /// Use Mac glass where it's allowed and wanted, else Windows' own blur.
 fn choose_glass() {
-    let on = lens::available() && prefs::get().liquid();
-    if with_app(|app| app.stage.is_some()).unwrap_or(true) {
-        return;
-    }
+    let Some(staged) = with_app(|app| app.stage.is_some()) else { return };
+    use_liquid((staged || lens::available()) && prefs::get().liquid());
+}
+
+fn use_liquid(on: bool) {
     dockwin::set_liquid(on);
     menu::set_liquid(on);
     menubar::set_liquid(on);
@@ -398,6 +411,36 @@ fn choose_glass() {
     welcome::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
+
+/// The graphics card's driver was updated or reset, and what Mac glass drew
+/// with is gone. Windows' own blur stands in while it starts anew: at once
+/// if it can, else a little later, as the driver takes its time.
+fn glass_lost(hwnd: HWND, again: u32, test: bool) {
+    if again == 0 {
+        if lens::card_gone().is_none() && !test {
+            // Told twice, and it's back already.
+            return;
+        }
+        elog!("the graphics driver was reset{}: glass starts again", lens::card_gone().map(|e| format!(" ({})", e.message())).unwrap_or_default());
+    }
+    use_liquid(false);
+    screen::close();
+    if with_app(|app| unsafe { app.kit.device.GetDeviceRemovedReason() }.is_err()).unwrap_or(false) {
+        // Everything else is drawn with this one: nothing left to save.
+        return start_afresh("what TIDE draws with is gone");
+    }
+    choose_glass();
+    let wanted = prefs::get().liquid() && with_app(|app| app.stage.is_some() || lens::available()).unwrap_or(false);
+    let there = with_app(|app| app.lens.is_some()).unwrap_or(false);
+    if wanted && !there && again < 5 {
+        GLASS_TRIES.store(again + 1, std::sync::atomic::Ordering::Relaxed);
+        unsafe { SetTimer(hwnd, GLASS_TIMER, 400 << again, None) };
+    } else if wanted {
+        info!("glass is back: {there}");
+    }
+}
+
+static GLASS_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The settings changed (see `settings::change`).
 fn changed(was: prefs::Prefs, p: prefs::Prefs) {
@@ -1298,10 +1341,19 @@ impl App {
             lens::exclude_from_capture(&[self.hwnd], false);
             return;
         }
+        if let Some(st) = &self.stage {
+            // Never left out of captures there: pictures are what it's for.
+            let made = lens::Lens::new(self.bar.compositor(), self.hwnd, WM_LENS).and_then(|mut l| l.show_still(&st.pixels, st.width, st.height, st.origin).map(|_| l));
+            self.lens = made.ok();
+            if self.state == State::Shown {
+                self.render_glass();
+            }
+            return;
+        }
         if !lens::exclude_from_capture(&[self.hwnd], true) {
             return;
         }
-        match lens::Lens::new(self.bar.compositor(), self.hwnd, WM_LENS, Some(self.device.clone())) {
+        match lens::Lens::new(self.bar.compositor(), self.hwnd, WM_LENS) {
             Ok(l) => {
                 l.prepare(active_monitor());
                 self.lens = Some(l);
@@ -2267,6 +2319,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_GLASS_LOST => {
+            match wparam.0 {
+                2 if on_stage() => panic!("asked to, for a test"),
+                3 if on_stage() => start_afresh("asked to, for a test"),
+                test => glass_lost(hwnd, 0, test == 1),
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == GLASS_TIMER => {
+            let _ = KillTimer(hwnd, GLASS_TIMER);
+            glass_lost(hwnd, GLASS_TRIES.load(std::sync::atomic::Ordering::Relaxed), false);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == COOL_TIMER => {
             with_app(|app| app.cool_down());
             LRESULT(0)
@@ -2472,6 +2537,16 @@ fn send_to_running(args: &[String]) -> bool {
             }
         } else if args.iter().any(|a| a == "--welcome") {
             PostMessageW(hwnd, WM_WELCOME, WPARAM(arg("--welcome").is_some_and(|v| v == "new") as usize), LPARAM(0));
+        } else if args.iter().any(|a| a == "--crash" || a == "--afresh") {
+            // On the stage only, for the guard's test.
+            if std::env::var_os("TIDE_ON_STAGE").is_some() {
+                PostMessageW(hwnd, WM_GLASS_LOST, WPARAM(if args.iter().any(|a| a == "--crash") { 2 } else { 3 }), LPARAM(0));
+            }
+        } else if args.iter().any(|a| a == "--lose-glass") {
+            // As if the graphics driver was reset, on the stage only.
+            if std::env::var_os("TIDE_ON_STAGE").is_some() {
+                PostMessageW(hwnd, WM_GLASS_LOST, WPARAM(1), LPARAM(0));
+            }
         } else if args.iter().any(|a| a == "--overview") {
             post(hwnd, WM_OVERVIEW);
         } else if let Some(n) = arg("--place") {
@@ -2528,7 +2603,8 @@ fn main() -> windows::core::Result<()> {
     if args.first().is_some_and(|a| a == "--icons") {
         helper::serve();
     }
-    taskbar::guard(&args);
+    guard::note_panics();
+    guard::run(&args);
     deskicons::run(&args);
     if send_to_running(&args) {
         return Ok(());
@@ -2547,8 +2623,10 @@ fn main() -> windows::core::Result<()> {
         ON_STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
         system::pretend();
     }
-    // Ready by the time the first window wants glass.
-    lens::warm();
+    if prefs::get().liquid() {
+        // Ready by the time the first window wants glass.
+        lens::warm();
+    }
     let with_dock = bench.is_none() && !args.iter().any(|a| a == "--no-dock");
     let mut going = (with_dock && !stage_mode).then(taskbar::begin);
     unsafe {
@@ -2580,7 +2658,6 @@ fn main() -> windows::core::Result<()> {
         restyle(&colours);
         let mut bar = bar::Bar::new(hwnd, colours, &kit)?;
         info!("memory with bar {:.1} MB", memory_mb());
-        let mut lens_renderer = None;
         let mut stage: Option<stage::Stage> = None;
         let (mut window, mut scale) = (RECT::default(), 1.0);
         if stage_mode {
@@ -2595,9 +2672,6 @@ fn main() -> windows::core::Result<()> {
             let area = RECT { left: rect.left - pad * 2, top: rect.top - pad, right: rect.right + pad * 2, bottom: rect.bottom + pad };
             let st = stage::Stage::new(area, s, light)?;
             info!("stage at {} {} {} {}", area.left, area.top, area.right, area.bottom);
-            let mut l = lens::Lens::new(bar.compositor(), hwnd, WM_LENS, Some(device.clone()))?;
-            l.show_still(&st.pixels, st.width, st.height, st.origin)?;
-            lens_renderer = Some(l);
             stage = Some(st);
             bar.layout(scale)?;
         }
@@ -2612,8 +2686,8 @@ fn main() -> windows::core::Result<()> {
         let app = App {
             hwnd,
             bar,
-            lens: lens_renderer,
-            device,
+            lens: None,
+            kit: kit.clone(),
             field: text::Field::default(),
             state: State::Hidden,
             generation: 0,
@@ -2658,6 +2732,10 @@ fn main() -> windows::core::Result<()> {
             pressed_row: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        lens::tell_of_loss(hwnd, WM_GLASS_LOST);
+        if stage_mode {
+            with_app(|app| app.set_liquid(prefs::get().liquid()));
+        }
         clips::tell(hwnd, WM_CLIPS);
         if stage_mode {
             clips::pretend();
@@ -2708,6 +2786,11 @@ fn main() -> windows::core::Result<()> {
         // `--query TEXT`: start with a search typed (for timing opens with results).
         if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
             with_app(|app| app.field.insert(q));
+        }
+
+        // On the stage only when that's what is tested.
+        if (!stage_mode && bench.is_none()) || std::env::var_os("TIDE_GUARD_TEST").is_some() {
+            guard::post();
         }
 
         // The stage is only for pictures: it takes no shortcut.

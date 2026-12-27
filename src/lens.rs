@@ -25,16 +25,17 @@ use windows::core::{s, ComInterface, PCSTR};
 use windows::Foundation::Numerics::Vector2;
 use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureSession};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOLEAN, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Composition::ICompositorInterop;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+use windows::Win32::System::Threading::{CreateEventW, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 use windows::UI::Composition::{CompositionBrush, CompositionStretch, Compositor};
 
 const SHADER: &str = include_str!("lens.hlsl");
@@ -229,18 +230,15 @@ pub struct Lens {
 }
 
 impl Lens {
-    /// `device`: share an existing Direct3D device (one device per app
-    /// saves memory); None makes one.
-    pub fn new(compositor: &Compositor, notify: HWND, message: u32, device: Option<ID3D11Device>) -> windows::core::Result<Lens> {
+    /// Every lens draws with the same device on the graphics card (`card`).
+    /// Fails while Frosted glass is chosen: nothing uses the card then.
+    pub fn new(compositor: &Compositor, notify: HWND, message: u32) -> windows::core::Result<Lens> {
+        if !crate::prefs::get().liquid() {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, windows::core::h!("Frosted glass is chosen").clone()));
+        }
         unsafe {
-            let device = match device {
-                Some(d) => d,
-                None => create_device()?,
-            };
+            let device = card()?;
             let context = device.GetImmediateContext()?;
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                mt.SetMultithreadProtected(true);
-            }
             let (vs_code, ps_code) = shaders()?;
             let mut vs = None;
             device.CreateVertexShader(vs_code, None, Some(&mut vs))?;
@@ -482,6 +480,9 @@ impl Lens {
         let view = strip.view.clone();
         if let Err(e) = self.draw(width, height, &c, &view) {
             crate::elog!("[LENS] draw failed: {}", e.message());
+            if card_gone().is_some() {
+                say_gone();
+            }
         }
     }
 
@@ -520,13 +521,127 @@ impl Drop for Lens {
     }
 }
 
-/// A hardware Direct3D 11 device that Direct2D can draw with too.
-pub fn create_device() -> windows::core::Result<ID3D11Device> {
+/// A Direct3D 11 device that Direct2D can draw with too.
+fn create(kind: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
     unsafe {
         let mut device = None;
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE(0), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None)?;
-        Ok(device.unwrap())
+        D3D11CreateDevice(None, kind, HMODULE(0), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None)?;
+        device.ok_or_else(windows::core::Error::from_win32)
     }
+}
+
+/// What everything but Mac glass is drawn with: Windows' own drawing on the
+/// processor (WARP). TIDE's pictures are small and drawn once; moving and
+/// blurring them is the compositor's work, on the graphics card either way.
+/// The card's driver would keep 40 to 50 MB in TIDE only to draw letters and
+/// icons no faster, and could be reset under it.
+pub fn create_device() -> windows::core::Result<ID3D11Device> {
+    create(D3D_DRIVER_TYPE_WARP).or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE))
+}
+
+/// The device on the graphics card, there while anything is made of Mac
+/// glass. It can go at any moment: a driver that's updated or reset takes
+/// it along, and Windows says so through `Loss`.
+struct Card {
+    device: ID3D11Device,
+    _loss: Option<Loss>,
+}
+
+/// Windows' word that the device is gone, turned into a message.
+struct Loss {
+    device: ID3D11Device4,
+    cookie: u32,
+    event: HANDLE,
+    wait: HANDLE,
+}
+
+thread_local! {
+    static CARD: std::cell::RefCell<Option<Card>> = const { std::cell::RefCell::new(None) };
+}
+/// Who's told (window, message) when the graphics card's device is gone.
+static TELL: std::sync::Mutex<(isize, u32)> = std::sync::Mutex::new((0, 0));
+
+pub fn tell_of_loss(hwnd: HWND, message: u32) {
+    *TELL.lock().unwrap_or_else(|e| e.into_inner()) = (hwnd.0, message);
+}
+
+unsafe extern "system" fn gone(_: *mut std::ffi::c_void, _: BOOLEAN) {
+    say_gone();
+}
+
+/// Safe from any thread, and more than once: whoever's told looks itself.
+pub fn say_gone() {
+    let (hwnd, message) = *TELL.lock().unwrap_or_else(|e| e.into_inner());
+    if hwnd != 0 {
+        unsafe { PostMessageW(HWND(hwnd), message, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+impl Loss {
+    fn watch(device: &ID3D11Device) -> windows::core::Result<Loss> {
+        unsafe {
+            let device: ID3D11Device4 = device.cast()?;
+            let event = CreateEventW(None, true, false, None)?;
+            let cookie = match device.RegisterDeviceRemovedEvent(event) {
+                Ok(c) => c,
+                Err(e) => {
+                    CloseHandle(event);
+                    return Err(e);
+                }
+            };
+            let mut wait = HANDLE(0);
+            if !RegisterWaitForSingleObject(&mut wait, event, Some(gone), None, INFINITE, WT_EXECUTEONLYONCE).as_bool() {
+                let e = windows::core::Error::from_win32();
+                device.UnregisterDeviceRemoved(cookie);
+                CloseHandle(event);
+                return Err(e);
+            }
+            Ok(Loss { device, cookie, event, wait })
+        }
+    }
+}
+
+impl Drop for Loss {
+    fn drop(&mut self) {
+        unsafe {
+            // Waits for `gone` to finish, should it be running.
+            let _ = UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE);
+            self.device.UnregisterDeviceRemoved(self.cookie);
+            CloseHandle(self.event);
+        }
+    }
+}
+
+fn card() -> windows::core::Result<ID3D11Device> {
+    CARD.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(c) = c.as_ref() {
+            return Ok(c.device.clone());
+        }
+        let device = create(D3D_DRIVER_TYPE_HARDWARE)?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe { mt.SetMultithreadProtected(true) };
+        }
+        let loss = Loss::watch(&device);
+        if let Err(e) = &loss {
+            crate::elog!("[LENS] won't hear of a driver reset: {}", e.message());
+        }
+        *c = Some(Card { device: device.clone(), _loss: loss.ok() });
+        Ok(device)
+    })
+}
+
+/// Nothing is made of Mac glass any more: the graphics card's device goes,
+/// and its driver's memory with it (screen.rs says when).
+pub fn let_card_go() {
+    if CARD.with(|c| c.borrow_mut().take()).is_some() {
+        crate::info!("[LENS] the graphics card isn't needed now");
+    }
+}
+
+/// Why the graphics card's device is gone, if it is.
+pub fn card_gone() -> Option<windows::core::Error> {
+    CARD.with(|c| c.borrow().as_ref().and_then(|c| unsafe { c.device.GetDeviceRemovedReason() }.err()))
 }
 
 fn swapchain(device: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<IDXGISwapChain1> {

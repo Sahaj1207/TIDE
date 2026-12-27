@@ -301,7 +301,7 @@ pub fn set_liquid(on: bool) {
         m.glass_ok = m.stage.is_none() && lens::exclude_from_capture(&[m.hwnd], true);
         if m.glass_ok && m.lens.is_none() {
             // Ahead of the first menu, so that one's as quick as the rest.
-            m.lens = lens::Lens::new(&m.kit.compositor, m.hwnd, WM_MENU_LENS, Some(m.kit.device.clone())).ok();
+            m.lens = lens::Lens::new(&m.kit.compositor, m.hwnd, WM_MENU_LENS).ok();
             if let Some(l) = &m.lens {
                 l.prepare(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) });
             }
@@ -436,7 +436,7 @@ impl Menu {
     fn start_glass(&mut self) {
         if let Some(st) = self.stage.clone() {
             if self.lens.is_none() {
-                self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, WM_MENU_LENS, Some(self.kit.device.clone())).ok();
+                self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, WM_MENU_LENS).ok();
             }
             if let Some(l) = self.lens.as_mut() {
                 let _ = l.show_still(&st.pixels, st.width, st.height, (st.area.left, st.area.top));
@@ -445,7 +445,7 @@ impl Menu {
             return self.reveal();
         }
         if self.glass_ok && self.lens.is_none() {
-            self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, WM_MENU_LENS, Some(self.kit.device.clone())).ok();
+            self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, WM_MENU_LENS).ok();
         }
         let window = self.window;
         let (p, middle) = (POINT { x: window.left + (window.right - window.left) / 2, y: window.top + (window.bottom - window.top) / 2 }, MONITOR_DEFAULTTONEAREST);

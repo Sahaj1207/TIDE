@@ -141,7 +141,24 @@ pub fn join(device: &ID3D11Device, hwnd: HWND, message: u32) -> windows::core::R
 
 pub fn part(id: u32) {
     rest(id);
-    with(|s| s.users.retain(|u| u.id != id));
+    with(|s| {
+        s.users.retain(|u| u.id != id);
+        if s.users.is_empty() {
+            // Unless there's glass again by then, it all goes.
+            unsafe { SetTimer(s.hwnd, REST_TIMER, REST_MS, None) };
+        }
+    });
+}
+
+/// End every capture at once, and let the graphics card go: nothing's made
+/// of glass now, or the card's device is gone. Glass made later starts anew.
+pub fn close() {
+    if let Some(mut s) = SCREEN.with(|s| s.borrow_mut().take()) {
+        s.end(|_| true);
+        // The thread that starts captures ends with its list of jobs.
+        unsafe { DestroyWindow(s.hwnd) };
+    }
+    crate::lens::let_card_go();
 }
 
 /// Glass `id` wants to see `monitor` from now on. False if it can't.
@@ -426,6 +443,10 @@ unsafe extern "system" fn screen_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_TIMER if wparam.0 == REST_TIMER => {
             let _ = KillTimer(hwnd, REST_TIMER);
+            if with(|s| s.users.is_empty()).unwrap_or(false) {
+                close();
+                return LRESULT(0);
+            }
             with(|s| {
                 let wanted: Vec<isize> = s.users.iter().map(|u| u.monitor).collect();
                 s.end(|m| !wanted.contains(&m));

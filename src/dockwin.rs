@@ -371,12 +371,7 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
         let prefs = prefs::get();
         dock.set_motion(crate::ui_settings().1, prefs.speed());
         dock.set_dots(prefs.dots);
-        let mut lens = None;
-        if let Some(st) = &stage {
-            let mut l = lens::Lens::new(dock.compositor(), hwnd, WM_DOCK_LENS, Some(kit.device.clone()))?;
-            l.show_still(&st.pixels, st.width, st.height, (st.area.left, st.area.top))?;
-            lens = Some(l);
-        }
+        let lens = stage.as_ref().and_then(|st| stage_lens(dock.compositor(), hwnd, st));
         let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
         let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let app = DockApp {
@@ -486,10 +481,23 @@ pub fn index_ready(items: &[Item]) {
     });
 }
 
+/// The Dock's Mac glass over the stand-in desktop.
+fn stage_lens(c: &windows::UI::Composition::Compositor, hwnd: HWND, st: &StageView) -> Option<lens::Lens> {
+    let mut l = lens::Lens::new(c, hwnd, WM_DOCK_LENS).ok()?;
+    l.show_still(&st.pixels, st.width, st.height, (st.area.left, st.area.top)).ok()?;
+    Some(l)
+}
+
 /// Mac glass may be used (or no longer): make the Dock's.
 pub fn set_liquid(on: bool) {
     with_dock(|d| {
-        if d.stage.is_some() || d.lens.is_some() == on {
+        if d.lens.is_some() == on {
+            return;
+        }
+        if let (Some(st), true) = (d.stage.clone(), on) {
+            // Never left out of captures there: pictures are what it's for.
+            d.lens = stage_lens(d.dock.compositor(), d.hwnd, &st);
+            d.render_glass();
             return;
         }
         if !on {
@@ -511,7 +519,7 @@ pub fn set_liquid(on: bool) {
         if let Some(g) = &d.drag {
             lens::exclude_from_capture(&[g.hwnd()], true);
         }
-        match lens::Lens::new(d.dock.compositor(), d.hwnd, WM_DOCK_LENS, Some(d.kit.device.clone())) {
+        match lens::Lens::new(d.dock.compositor(), d.hwnd, WM_DOCK_LENS) {
             Ok(l) => {
                 d.lens = Some(l);
                 d.start_capture();

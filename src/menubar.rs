@@ -1381,9 +1381,9 @@ mod tests {
             mark("first text");
             kit.text("Hello again", &f, 300.0, 30.0).unwrap();
             mark("next text");
-            let _l = lens::Lens::new(&kit.compositor, HWND(0), 0, Some(device.clone())).unwrap();
+            let _l = lens::Lens::new(&kit.compositor, HWND(0), 0).unwrap();
             mark("first lens");
-            let _m = lens::Lens::new(&kit.compositor, HWND(0), 0, Some(device)).unwrap();
+            let _m = lens::Lens::new(&kit.compositor, HWND(0), 0).unwrap();
             mark("next lens");
             tasks::windows();
             mark("open windows");

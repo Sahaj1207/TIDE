@@ -269,7 +269,7 @@ impl Sheet {
 
     fn start_glass(&mut self) {
         if self.lens.is_none() && (self.glass_ok || self.stage.is_some()) {
-            self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, self.message, Some(self.kit.device.clone())).ok();
+            self.lens = lens::Lens::new(&self.kit.compositor, self.hwnd, self.message).ok();
         }
         if let Some(st) = self.stage.clone() {
             if let Some(l) = self.lens.as_mut() {
