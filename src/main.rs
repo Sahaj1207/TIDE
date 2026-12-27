@@ -38,6 +38,7 @@
 mod actions;
 mod banner;
 mod bar;
+mod beam;
 mod calc;
 mod chosen;
 mod clips;
@@ -65,6 +66,7 @@ mod menubar;
 mod overview;
 mod power;
 mod prefs;
+mod qr;
 mod preview;
 mod rank;
 mod screen;
@@ -86,6 +88,7 @@ mod text;
 mod timer;
 mod welcome;
 mod widgets;
+mod zip;
 
 use std::cell::RefCell;
 use std::time::Instant;
