@@ -34,6 +34,8 @@ const STALL: Duration = Duration::from_secs(20);
 /// The page hears from the PC at least this often.
 const BEAT: Duration = Duration::from_secs(2);
 const MOST_CONNECTIONS: usize = 48;
+/// All that's offered, as one.
+pub const ALL: &str = "Phone Drop.zip";
 /// A folder with more in it isn't sent.
 const MOST_FILES: usize = 20_000;
 /// Windows' FILE_FLAG_SEQUENTIAL_SCAN.
@@ -86,6 +88,8 @@ struct Move {
     /// The offer sent, by its number.
     offer: u32,
     phone: String,
+    /// The lot it belongs to.
+    lot: u32,
     now: Now,
     /// Bytes that are across, and when the last came.
     done: AtomicU64,
@@ -108,6 +112,22 @@ struct Coming {
     when: Option<SystemTime>,
 }
 
+/// What a phone sent, or was sent, in one go.
+struct Lot {
+    id: u32,
+    here: bool,
+    phone: String,
+    /// The page's own name for it.
+    run: String,
+    /// How many there'll be, and how much, as far as it's known.
+    count: usize,
+    bytes: u64,
+    /// Stopped: no more of it is taken.
+    off: bool,
+    /// There was no room for some of it.
+    full: bool,
+}
+
 struct Phone {
     id: String,
     kind: &'static str,
@@ -124,6 +144,7 @@ struct State {
     /// All of them as one, made when first asked for.
     all: Option<Arc<Zip>>,
     moves: Vec<Move>,
+    lots: Vec<Lot>,
     phones: Vec<Phone>,
     ended: bool,
 }
@@ -151,7 +172,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Scene {
     pub phones: Vec<&'static str>,
     pub offers: Vec<Offered>,
-    pub moves: Vec<Moved>,
+    /// The newest last.
+    pub lots: Vec<Group>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,18 +183,26 @@ pub struct Offered {
     pub size: u64,
 }
 
+/// A lot, as the panel shows it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Moved {
+pub struct Group {
     pub id: u32,
-    pub name: String,
-    pub size: u64,
-    pub done: u64,
+    /// From a phone to here.
     pub here: bool,
     pub phone: &'static str,
+    /// Files there are in it, and that are across.
+    pub count: usize,
+    pub across: usize,
+    pub size: u64,
+    pub done: u64,
     pub now: Now,
     /// Nothing has moved for a while: the phone sleeps or is out of reach.
     pub waiting: bool,
-    pub path: Option<PathBuf>,
+    pub full: bool,
+    /// The one file's name, or the last one's.
+    pub name: String,
+    /// Those that are here, the newest last.
+    pub paths: Vec<PathBuf>,
 }
 
 pub struct Beam {
@@ -253,18 +283,18 @@ impl Beam {
         });
     }
 
-    /// Stop a file on its way, or forget one that's done.
+    /// Stop a lot on its way, or forget one that's done.
     pub fn stop(&self, id: u32) {
-        let coming = self.s.change(|st| {
-            let i = st.moves.iter().position(|m| m.id == id)?;
-            if st.moves[i].now != Now::Going {
-                st.moves.remove(i);
-                return None;
+        let left = self.s.change(|st| {
+            let going = st.moves.iter().any(|m| m.lot == id && m.now == Now::Going) || st.group(id, 0).is_some_and(|g| g.now == Now::Going);
+            if going {
+                return st.halt(id);
             }
-            st.moves[i].now = Now::Off;
-            st.moves[i].coming.take()
+            st.lots.retain(|l| l.id != id);
+            st.moves.retain(|m| m.lot != id);
+            Vec::new()
         });
-        if let Some(c) = coming {
+        for c in left {
             discard(&c);
         }
     }
@@ -272,25 +302,10 @@ impl Beam {
     pub fn look(&self) -> Scene {
         let st = lock(&self.s.state);
         let now = self.s.now();
-        let kind = |id: &str| st.phones.iter().find(|p| p.id == id).map_or("Phone", |p| p.kind);
         Scene {
             phones: st.phones.iter().filter(|p| p.pages > 0).map(|p| p.kind).collect(),
             offers: st.offers.iter().map(|o| Offered { id: o.id, name: o.name.clone(), size: o.size }).collect(),
-            moves: st
-                .moves
-                .iter()
-                .map(|m| Moved {
-                    id: m.id,
-                    name: m.name.clone(),
-                    size: m.size,
-                    done: m.done.load(SeqCst),
-                    here: m.here,
-                    phone: kind(&m.phone),
-                    now: m.now,
-                    waiting: m.now == Now::Going && now.saturating_sub(m.last.load(SeqCst)) > 2500,
-                    path: m.path.clone(),
-                })
-                .collect(),
+            lots: st.lots.iter().filter_map(|l| st.group(l.id, now)).collect(),
         }
     }
 
@@ -350,6 +365,49 @@ fn discard(c: &Mutex<Coming>) {
     c.turn += 1;
     if c.file.take().is_some() {
         let _ = std::fs::remove_file(&c.part);
+    }
+}
+
+impl State {
+    fn group(&self, id: u32, now: u64) -> Option<Group> {
+        let l = self.lots.iter().find(|l| l.id == id)?;
+        let mine: Vec<&Move> = self.moves.iter().filter(|m| m.lot == id).collect();
+        let kept: Vec<&&Move> = mine.iter().filter(|m| m.now != Now::Off).collect();
+        let last = mine.iter().map(|m| m.last.load(SeqCst)).max()?;
+        let across = mine.iter().filter(|m| m.now == Now::Done).count();
+        // The page tells how many it has; some may not have begun.
+        let begun = kept.iter().map(|m| m.size).sum::<u64>();
+        let (count, size) = if l.off || l.full { (kept.len(), begun) } else { (l.count.max(kept.len()), l.bytes.max(begun)) };
+        let going = mine.iter().any(|m| m.now == Now::Going) || across < count;
+        Some(Group {
+            id,
+            here: l.here,
+            phone: self.phones.iter().find(|p| p.id == l.phone).map_or("Phone", |p| p.kind),
+            count,
+            across,
+            size,
+            done: kept.iter().map(|m| m.done.load(SeqCst)).sum::<u64>().min(size),
+            now: if going { Now::Going } else if across > 0 { Now::Done } else { Now::Off },
+            waiting: going && now.saturating_sub(last) > 2500,
+            full: l.full,
+            name: kept.last().or(mine.last().as_ref()).map(|m| m.name.clone()).unwrap_or_default(),
+            paths: mine.iter().filter_map(|m| m.path.clone()).collect(),
+        })
+    }
+
+    /// Take no more of lot `id`. Returns what was being written.
+    fn halt(&mut self, id: u32) -> Vec<Arc<Mutex<Coming>>> {
+        if let Some(l) = self.lots.iter_mut().find(|l| l.id == id) {
+            l.off = true;
+        }
+        self.moves
+            .iter_mut()
+            .filter(|m| m.lot == id && m.now == Now::Going)
+            .filter_map(|m| {
+                m.now = Now::Off;
+                m.coming.take()
+            })
+            .collect()
     }
 }
 
@@ -639,12 +697,13 @@ fn answer(s: &Arc<Shared>, line: &mut Line, r: &Request) -> io::Result<()> {
         }
         (false, Some("up"), None) if r.verb == "POST" => begin(s, line, r),
         (false, Some("up"), Some(id)) => take(s, line, r, id),
-        (false, Some("stop"), Some(id)) if r.verb == "POST" => {
-            let coming = s.change(|st| st.moves.iter_mut().find(|m| m.id == id && m.now == Now::Going && m.phone == r.say("p")).and_then(|m| {
-                m.now = Now::Off;
-                m.coming.take()
-            }));
-            if let Some(c) = coming {
+        (false, Some("stop"), None) if r.verb == "POST" => {
+            skip(line, r.length)?;
+            let left = s.change(|st| {
+                let id = st.lots.iter().find(|l| l.here && l.phone == r.say("p") && l.run == r.say("b")).map(|l| l.id);
+                id.map(|id| st.halt(id)).unwrap_or_default()
+            });
+            for c in left {
                 discard(&c);
             }
             line.reply("200 OK", JSON, "", b"{}", r)
@@ -768,8 +827,10 @@ fn called(name: &str) -> String {
 fn send(s: &Arc<Shared>, line: &mut Line, r: &Request, id: u32) -> io::Result<()> {
     let missing = |line: &mut Line| line.reply("404 Not Found", HTML, RULES, "This file isn\u{2019}t offered any more.".as_bytes(), r);
     let (name, body, size) = if id == 0 {
-        let Some(z) = all(s) else { return missing(line) };
-        ("Phone Drop.zip".to_string(), Body::Zip(z.clone()), z.size)
+        // Nothing is offered: an empty one helps nobody.
+        let some = !lock(&s.state).offers.is_empty();
+        let Some(z) = some.then(|| all(s)).flatten() else { return missing(line) };
+        (ALL.to_string(), Body::Zip(z.clone()), z.size)
     } else {
         let st = lock(&s.state);
         let Some(o) = st.offers.iter().find(|o| o.id == id) else {
@@ -914,9 +975,17 @@ impl Shared {
             if let Some(m) = st.moves.iter_mut().find(|m| !m.here && m.offer == offer && m.phone == phone && m.now == Now::Going && m.size == size) {
                 return m.id;
             }
+            // With what else goes to it now, or went a moment ago.
+            let now = self.now();
+            let lot = st.moves.iter().rev().find(|m| !m.here && m.phone == phone && (m.now == Now::Going || now.saturating_sub(m.last.load(SeqCst)) < 4000)).map(|m| m.lot);
+            let lot = lot.filter(|l| st.lots.iter().any(|x| x.id == *l && !x.off)).unwrap_or_else(|| {
+                st.next += 1;
+                st.lots.push(Lot { id: st.next, here: false, phone: phone.into(), run: String::new(), count: 0, bytes: 0, off: false, full: false });
+                st.next
+            });
             st.next += 1;
             let id = st.next;
-            st.moves.push(Move { id, name: name.into(), size, here: false, offer, phone: phone.into(), now: Now::Going, done: AtomicU64::new(0), last: AtomicU64::new(self.now()), parts: Spans::default(), path: None, coming: None });
+            st.moves.push(Move { id, name: name.into(), size, here: false, offer, phone: phone.into(), lot, now: Now::Going, done: AtomicU64::new(0), last: AtomicU64::new(self.now()), parts: Spans::default(), path: None, coming: None });
             id
         })
     }
@@ -978,7 +1047,28 @@ fn begin(s: &Arc<Shared>, line: &mut Line, r: &Request) -> io::Result<()> {
             return line.reply("200 OK", JSON, "", format!("{{\"id\":{id},\"have\":{}}}", c.have).as_bytes(), r);
         }
     }
+    // Which lot it's part of: the page tells how much there'll be.
+    let run = r.say("b");
+    let (count, bytes) = (r.number("c").unwrap_or(1).min(100_000) as usize, r.number("z").unwrap_or(size));
+    let lot = s.change(|st| {
+        if let Some(l) = st.lots.iter_mut().find(|l| l.here && l.phone == phone && l.run == run) {
+            (l.count, l.bytes) = (count, bytes);
+            return (!l.off).then_some(l.id);
+        }
+        st.next += 1;
+        st.lots.push(Lot { id: st.next, here: true, phone: phone.into(), run: run.into(), count, bytes, off: false, full: false });
+        Some(st.next)
+    });
+    let Some(lot) = lot else { return line.reply("410 Gone", JSON, "", b"{\"why\":\"gone\"}", r) };
+    let full = |s: &Shared| {
+        s.change(|st| {
+            if let Some(l) = st.lots.iter_mut().find(|l| l.id == lot) {
+                l.full = true;
+            }
+        })
+    };
     if room(&s.inbox).is_some_and(|n| n < size.saturating_add(200 << 20)) {
+        full(s);
         return line.reply("507 Insufficient Storage", JSON, "", b"{\"why\":\"room\"}", r);
     }
     let name = clean(r.say("n"));
@@ -998,6 +1088,7 @@ fn begin(s: &Arc<Shared>, line: &mut Line, r: &Request) -> io::Result<()> {
         Ok(m) => m,
         Err(e) => {
             elog!("phone drop: nowhere to put it ({:?})", e.kind());
+            full(s);
             return line.reply("500 Internal Server Error", JSON, "", b"{\"why\":\"write\"}", r);
         }
     };
@@ -1005,7 +1096,7 @@ fn begin(s: &Arc<Shared>, line: &mut Line, r: &Request) -> io::Result<()> {
     let coming = Arc::new(Mutex::new(Coming { key: key.into(), file: Some(file), part, have: 0, turn: 1, when }));
     let id = s.change(|st| {
         st.next += 1;
-        st.moves.push(Move { id: st.next, name, size, here: true, offer: 0, phone: phone.into(), now: Now::Going, done: AtomicU64::new(0), last: AtomicU64::new(s.now()), parts: Spans::default(), path: None, coming: Some(coming) });
+        st.moves.push(Move { id: st.next, name, size, here: true, offer: 0, phone: phone.into(), lot, now: Now::Going, done: AtomicU64::new(0), last: AtomicU64::new(s.now()), parts: Spans::default(), path: None, coming: Some(coming) });
         st.next
     });
     if size == 0 {
@@ -1346,7 +1437,9 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), data);
         assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs(1_700_000_000));
         let s = b.look();
-        assert!(s.moves.iter().all(|m| m.now == Now::Done && m.here && m.done == m.size && m.path.is_some()));
+        assert_eq!(s.lots.len(), 1);
+        let l = &s.lots[0];
+        assert!(l.now == Now::Done && l.here && l.done == l.size && l.across == 2 && l.paths.len() == 2, "{l:?}");
         // Nothing in it at all is a file too.
         ask(&b, "POST", "/up?p=A&k=e&n=empty.txt&s=0", "", b"");
         assert!(r.came().contains(&"empty.txt".to_string()));
@@ -1363,7 +1456,7 @@ mod tests {
         let mut c = connect(&b);
         c.write_all(format!("PUT /{}/up/{id}?at=0 HTTP/1.1\r\nContent-Length: {}\r\n\r\n", b.key(), data.len()).as_bytes()).unwrap();
         c.write_all(&data[..1_500_000]).unwrap();
-        wait("the first part", || b.look().moves[0].done >= 1_000_000);
+        wait("the first part", || b.look().lots[0].done >= 1_000_000);
         drop(c);
         // ...and asks again: the same file, and what's here is kept.
         let (_, body) = ask(&b, "POST", &begin, "", b"");
@@ -1390,7 +1483,7 @@ mod tests {
         let mut asleep = connect(&b);
         asleep.write_all(format!("PUT /{}/up/{id}?at=0 HTTP/1.1\r\nContent-Length: {}\r\n\r\n", b.key(), data.len()).as_bytes()).unwrap();
         asleep.write_all(&data[..600_000]).unwrap();
-        wait("the first part", || b.look().moves[0].done > 0);
+        wait("the first part", || b.look().lots[0].done > 0);
         std::thread::sleep(Duration::from_millis(100));
         let have = number(&ask(&b, "POST", &begin, "", b"").1, "have") as usize;
         // What it still sends is no longer taken.
@@ -1404,19 +1497,30 @@ mod tests {
         let r = Room::new("stop");
         let b = r.beam();
         for (n, by_phone) in [(0, true), (1, false)] {
-            let id = number(&ask(&b, "POST", &format!("/up?p=A&k=x{n}&n=x.bin&s=1000"), "", b"").1, "id");
-            assert_eq!(r.came().len(), 1);
+            // Two of five have begun.
+            let begin = |k: usize| ask(&b, "POST", &format!("/up?p=A&b=run{n}&c=5&z=5000&k=x{n}{k}&n=x.bin&s=1000"), "", b"");
+            let id = number(&begin(0).1, "id");
+            begin(1);
+            assert_eq!(r.came().len(), 2);
+            let l = b.look().lots.last().unwrap().clone();
+            assert_eq!((l.count, l.size, l.across, l.now), (5, 5000, 0, Now::Going));
             // Not another phone's to stop.
-            ask(&b, "POST", &format!("/stop/{id}?p=B"), "", b"");
-            assert_eq!(r.came().len(), 1);
+            ask(&b, "POST", &format!("/stop?p=B&b=run{n}"), "", b"");
+            assert_eq!(r.came().len(), 2);
             if by_phone {
-                ask(&b, "POST", &format!("/stop/{id}?p=A"), "", b"");
+                ask(&b, "POST", &format!("/stop?p=A&b=run{n}"), "", b"");
             } else {
-                b.stop(id as u32);
+                b.stop(l.id);
             }
             assert_eq!(r.came().len(), 0);
+            assert_eq!(b.look().lots.last().unwrap().now, Now::Off);
             assert!(ask(&b, "PUT", &format!("/up/{id}?at=0"), "", &[0; 1000]).0.starts_with("HTTP/1.1 410"));
+            assert!(begin(2).0.starts_with("HTTP/1.1 410"));
         }
+        // One that's over is forgotten.
+        let id = b.look().lots[0].id;
+        b.stop(id);
+        assert_eq!(b.look().lots.len(), 1);
         ask(&b, "POST", "/up?p=A&k=y&n=y.bin&s=1000", "", b"");
         b.end();
         assert_eq!(r.came().len(), 0);
@@ -1434,18 +1538,18 @@ mod tests {
         let (head, body) = ask(&b, "GET", &format!("/f/{id}/x?p=A"), "", b"");
         assert!(head.contains("filename*=UTF-8''caf%C3%A9%20%27x%27.bin"), "{head}");
         assert!(body == data);
-        wait("done", || b.look().moves[0].now == Now::Done);
+        wait("done", || b.look().lots[0].now == Now::Done);
         // In two goes, as after a break.
         let (head, one) = ask(&b, "GET", &format!("/f/{id}?p=B"), "Range: bytes=0-999999\r\n", b"");
         assert!(head.starts_with("HTTP/1.1 206") && head.contains("Content-Range: bytes 0-999999/2500000"));
-        assert_eq!(b.look().moves[1].now, Now::Going);
+        assert_eq!(b.look().lots[1].now, Now::Going);
         let (_, two) = ask(&b, "GET", &format!("/f/{id}?p=B"), "Range: bytes=1000000-\r\n", b"");
         assert!([one, two].concat() == data);
-        wait("both parts", || b.look().moves[1].now == Now::Done);
-        assert_eq!(b.look().moves.len(), 2);
+        wait("both parts", || b.look().lots[1].now == Now::Done);
+        assert_eq!(b.look().lots.len(), 2);
         // Only looked at: nothing was moved.
         assert!(!ask(&b, "GET", &format!("/f/{id}?v=1"), "Range: bytes=0-1\r\n", b"").0.contains("attachment"));
-        assert_eq!(b.look().moves.len(), 2);
+        assert_eq!(b.look().lots.len(), 2);
         b.withdraw(id);
         assert!(ask(&b, "GET", &format!("/f/{id}"), "", b"").0.starts_with("HTTP/1.1 404"));
     }

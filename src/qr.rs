@@ -205,12 +205,6 @@ impl Qr {
         x < self.side && y < self.side && self.dark[y * self.side + x]
     }
 
-    /// Is this dot part of one of the three eyes?
-    pub fn eye(&self, x: usize, y: usize) -> bool {
-        let far = self.side - 7;
-        (x < 7 && y < 7) || (x >= far && y < 7) || (x < 7 && y >= far)
-    }
-
     /// How hard it is to read, by the standard's four rules.
     fn unrest(&self) -> usize {
         let n = self.side;

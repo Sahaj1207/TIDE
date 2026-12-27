@@ -477,8 +477,22 @@ fn size_of_png(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 pub unsafe fn to_png(wic: &IWICImagingFactory, source: &IWICBitmapSource, kind: windows::core::GUID) -> windows::core::Result<Vec<u8>> {
+    encode(wic, source, kind, GUID_ContainerFormatPng)
+}
+
+/// Pixels as a small JPEG, on white where they're clear: BGRA, premultiplied.
+pub fn to_jpeg(bgra: &[u8], w: u32, h: u32) -> windows::core::Result<Vec<u8>> {
+    let px: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]].map(|c| c.saturating_add(255 - p[3]))).collect();
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let b = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat24bppBGR, w * 3, &px)?;
+        encode(&wic, &b.cast()?, GUID_WICPixelFormat24bppBGR, GUID_ContainerFormatJpeg)
+    }
+}
+
+unsafe fn encode(wic: &IWICImagingFactory, source: &IWICBitmapSource, kind: windows::core::GUID, into: windows::core::GUID) -> windows::core::Result<Vec<u8>> {
     let stream = CreateStreamOnHGlobal(HGLOBAL(0), true)?;
-    let coder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+    let coder = wic.CreateEncoder(&into, std::ptr::null())?;
     coder.Initialize(&stream, WICBitmapEncoderNoCache)?;
     let (mut frame, mut options) = (None, None);
     coder.CreateNewFrame(&mut frame, &mut options)?;

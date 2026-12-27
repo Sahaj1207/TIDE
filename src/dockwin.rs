@@ -69,6 +69,8 @@ const REFRESH_MS: u32 = 120;
 const EDGE_TIMER: usize = 3;
 /// At start the Dock shows for a moment before it hides.
 const PEEK_TIMER: usize = 4;
+/// Files have rested on the edge.
+const FILES_TIMER: usize = 5;
 const PEEK_MS: u32 = 1800;
 /// How long it stays out after a change in its settings.
 const TRY_MS: u32 = 1200;
@@ -95,6 +97,7 @@ mod cmd {
     pub const MAGNIFY: u32 = 21;
     pub const SETTINGS: u32 = 22;
     pub const QUIT_TIDE: u32 = 23;
+    pub const PHONE_OFF: u32 = 24;
     /// 100 on: the app's windows, in the menu's order.
     pub const WINDOW: u32 = 100;
 }
@@ -210,6 +213,8 @@ struct DockApp {
     badges: Option<(HWND, DesktopWindowTarget)>,
     /// Mac glass is on: TIDE's windows stay out of what it captures.
     glass_ok: bool,
+    /// Files are held over it: the phone's icon comes to take them.
+    files: bool,
     /// Put away with Hide: those don't show there, as on a Mac.
     put_away: HashSet<isize>,
     /// Whose menu just closed, for its choice.
@@ -469,6 +474,7 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             thumbs: HashMap::new(),
             badges: None,
             glass_ok: false,
+            files: false,
             put_away: HashSet::new(),
             last_menu: None,
             dragged: (0.0, 0.0),
@@ -510,6 +516,7 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             elog!("dock: no shell hook; open apps show when the pointer comes by");
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        crate::drops::accept(hwnd, dragged);
         with_dock(|d| {
             let _ = d.dock.appear();
             d.render_glass();
@@ -800,6 +807,59 @@ impl DockApp {
         }
     }
 
+    /// Files are held at (x, y), desktop px. Above the Dock, where only its
+    /// icons grow, they aren't its business: it steps aside for what's there.
+    fn files_at(&mut self, x: i32, y: i32) -> bool {
+        let mut p = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut p);
+        }
+        let on = if self.dock.is_out() { self.dock.over(p.x as f32, p.y as f32) } else { p.y >= self.dock.edge_area().1 };
+        if on != self.files {
+            if on {
+                self.files_in();
+            } else {
+                self.files_out();
+            }
+        }
+        on
+    }
+
+    /// Files are held over the Dock, or over the edge it comes from.
+    fn files_in(&mut self) {
+        self.files = true;
+        self.show_open();
+        if self.dock.is_out() {
+            self.point_at_phone();
+        } else {
+            self.waiting = false;
+            self.fresh_glass();
+            unsafe { SetTimer(self.hwnd, FILES_TIMER, self.prefs.wait.max(1.0) as u32, None) };
+        }
+    }
+
+    /// Wherever they're let go, it's the phone they go to: its icon grows
+    /// and says so.
+    fn point_at_phone(&mut self) {
+        let at = (0..200).find(|&i| self.dock.key(i) == Some(PHONE)).map(|i| self.dock.tile_px(i as f32));
+        if !self.dock.is_out() {
+            self.reveal(at);
+        }
+        self.widen();
+        self.dock.pointer(at);
+        self.start_motion();
+    }
+
+    /// They went away, or were let go.
+    fn files_out(&mut self) {
+        self.files = false;
+        unsafe {
+            let _ = KillTimer(self.hwnd, FILES_TIMER);
+        }
+        self.leave();
+        self.show_open();
+    }
+
     /// The pointer left the Dock: it goes, or its icons shrink back.
     fn leave(&mut self) {
         if self.busy() {
@@ -954,6 +1014,9 @@ impl DockApp {
             let name = if self.stage.is_some() { "Window".into() } else { tasks::title(w) };
             tiles.push(TileInfo { key: mini_key(w), kind: Kind::Window, name, icon: app.and_then(|e| e.pin.icon()), running: false });
         }
+        if self.files || crate::phonedrop::is_on() {
+            tiles.push(TileInfo { key: PHONE.into(), kind: Kind::App, name: "Phone Drop".into(), icon: Some(Icon::Sign(crate::signs::Sign::Phone)), running: crate::phonedrop::is_on() });
+        }
         tiles.push(TileInfo { key: "trash".into(), kind: Kind::App, name: "Recycle Bin".into(), icon: Some(Icon::Item(tasks::RECYCLE_BIN.into())), running: false });
         // Apps that opened behind the others were used before them all.
         self.recent.retain(|k| entries.iter().any(|e| e.key == *k && !e.wins.is_empty()));
@@ -1105,8 +1168,13 @@ impl DockApp {
 
     fn ask_icons(&mut self) {
         for (icon, size) in self.dock.icons_needed() {
-            if icon == Icon::Own {
-                if let Ok(bgra) = crate::style::settings_icon(&self.kit, size) {
+            let own = match icon {
+                Icon::Own => Some(crate::style::settings_icon(&self.kit, size)),
+                Icon::Sign(sign) => Some(crate::style::sign_icon(&self.kit, sign, size)),
+                _ => None,
+            };
+            if let Some(own) = own {
+                if let Ok(bgra) = own {
                     self.dock.add_icon(index::Pixels { icon, size, bgra });
                 }
             } else if self.asked.insert((icon.clone(), size)) {
@@ -1400,6 +1468,7 @@ impl DockApp {
         let rows = match key.as_deref() {
             None => self.dock_rows(),
             Some("trash") => vec![Row::item("Open", cmd::OPEN), Row::Line, if bin_is_empty() { Row::off("Empty Recycle Bin…") } else { Row::item("Empty Recycle Bin…", cmd::EMPTY) }],
+            Some(PHONE) => vec![Row::item("Open", cmd::OPEN), Row::Line, Row::item("Turn Off Phone Drop", cmd::PHONE_OFF)],
             Some(k) if k.starts_with("win:") => vec![Row::item("Open", cmd::OPEN), Row::Line, Row::item("Close", cmd::CLOSE)],
             Some(k) => self.app_rows(k)?,
         };
@@ -1503,6 +1572,9 @@ impl DockApp {
             }
             return None;
         }
+        if key == PHONE {
+            return Some(After::Phone(id == cmd::OPEN));
+        }
         if let Some(w) = self.minis.iter().find(|w| mini_key(**w) == key) {
             match id {
                 cmd::OPEN => tasks::restore(*w),
@@ -1563,6 +1635,11 @@ impl DockApp {
         let Some(key) = self.dock.key(i).map(String::from) else { return };
         if key == "trash" {
             crate::launch("shell:RecycleBinFolder".into());
+            return;
+        }
+        if key == PHONE {
+            // Once the Dock isn't in use.
+            unsafe { PostMessageW(self.hwnd, WM_DOCK_TEST, WPARAM(16), LPARAM(0)) };
             return;
         }
         if let Some(w) = self.minis.iter().find(|w| mini_key(**w) == key) {
@@ -1727,6 +1804,8 @@ enum After {
     Settings,
     EmptyBin,
     QuitTide,
+    /// Open Phone Drop, or turn it off.
+    Phone(bool),
     /// Choose a picture for this app, and its name.
     Icon(index::Icon, String),
     Restyle,
@@ -1734,6 +1813,32 @@ enum After {
 
 unsafe extern "system" fn badges_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// The phone's icon, there while Phone Drop is on or files are held here.
+const PHONE: &str = "phone";
+
+/// Phone Drop was turned on or off.
+pub fn phone_changed() {
+    with_dock(|d| d.show_open());
+}
+
+/// Files held over the Dock.
+fn dragged(_: HWND, d: crate::drops::Drag) -> bool {
+    use crate::drops::Drag;
+    match d {
+        Drag::At(x, y) => return with_dock(|d| d.files_at(x, y)).unwrap_or(false),
+        Drag::Out => {
+            with_dock(|d| d.files_out());
+        }
+        Drag::Dropped(files) => {
+            with_dock(|d| d.files_out());
+            if !crate::only_staged("send dropped files") {
+                crate::phonedrop::send(files, true);
+            }
+        }
+    }
+    true
 }
 
 fn mini_key(w: HWND) -> String {
@@ -1762,6 +1867,8 @@ fn on_pick(p: Pick) {
         Some(After::Overview(w)) => crate::overview::open(Some(w)),
         Some(After::EmptyBin) => empty_bin(),
         Some(After::QuitTide) => crate::quit(),
+        Some(After::Phone(true)) => crate::phonedrop::open(),
+        Some(After::Phone(false)) => crate::phonedrop::end(),
         Some(After::Icon(icon, name)) => change_icon(icon, name),
         Some(After::Restyle) => crate::restyle_all(),
         None => {}
@@ -2024,6 +2131,17 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }
                 }
                 12 => crate::settings::open(n as usize),
+                // Held `n` px above the screen's bottom, or on the Dock.
+                14 => {
+                    let on = with_dock(|d| if n > 0.0 { d.files_at((d.window.left + d.window.right) / 2, d.window.bottom - n as i32) } else { d.files_in(); true });
+                    info!("dock: files held here: {on:?}");
+                }
+                15 => {
+                    with_dock(|d| d.files_out());
+                    crate::phonedrop::send(Vec::new(), true);
+                    crate::phonedrop::test(1);
+                }
+                16 => crate::phonedrop::open(),
                 what => {
                     with_dock(|d| d.test(what, n));
                 }
@@ -2074,6 +2192,15 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_TIMER if wparam.0 == EDGE_TIMER => {
             let _ = KillTimer(hwnd, EDGE_TIMER);
             with_dock(|d| d.edge());
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == FILES_TIMER => {
+            let _ = KillTimer(hwnd, FILES_TIMER);
+            with_dock(|d| {
+                if d.files {
+                    d.point_at_phone();
+                }
+            });
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PEEK_TIMER => {

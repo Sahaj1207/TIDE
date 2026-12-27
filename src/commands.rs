@@ -28,6 +28,8 @@ pub enum Do {
     PlayPause,
     Next,
     Previous,
+    /// Files between here and a phone.
+    Phone,
     Screenshot,
     Cast,
     Notifications,
@@ -119,6 +121,7 @@ pub fn all(s: &State) -> Vec<Command> {
     }
     add("Show All Windows", &["mission control", "expose", "task view", "overview"], "aw", Sign::Overview, 0, Do::Overview);
     add("Control Center", &["quick settings", "toggles"], "cc", Sign::Controls, 0, Do::Controls);
+    add("Phone Drop", &["airdrop", "send to phone", "iphone", "android", "transfer files", "share", "mobile"], "pd", Sign::Phone, 0, Do::Phone);
     add("Take a Screenshot", &["screen capture", "snip", "screen recording"], "sc", Sign::Camera, 0, Do::Screenshot);
     if s.dark {
         add("Light Mode", &["appearance", "day", "theme"], "lm", Sign::Sun, 0, Do::Dark(false));
@@ -434,6 +437,7 @@ pub fn run(act: Do, front: windows::Win32::Foundation::HWND, staged: bool) {
         }
         Do::Overview => crate::overview::open(None),
         Do::Controls => crate::control::open(),
+        Do::Phone => crate::phonedrop::open(),
         Do::Settings => crate::settings::open(crate::settings::GENERAL),
         Do::Welcome => crate::welcome::open(false),
         Do::Dark(on) => system::ask(Ask::Dark(on)),

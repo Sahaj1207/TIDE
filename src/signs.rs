@@ -1,7 +1,7 @@
 //! Small drawn pictures for TIDE's own actions and Search's views: white on
 //! a coloured tile as in the Mac's Settings, or plain in one colour.
 
-use crate::control::{bluetooth_icon, cast, cup, half_moon, overview_icon, padlock, speaker, sun, viewfinder, Pen};
+use crate::control::{bluetooth_icon, cast, cup, half_moon, overview_icon, padlock, phone, speaker, sun, viewfinder, Pen};
 use crate::kit::{gear, rgba, tile};
 use crate::snap;
 use windows::core::Result;
@@ -41,6 +41,8 @@ pub enum Sign {
     Files,
     Actions,
     Search,
+    /// A phone, and something on its way to it.
+    Phone,
 }
 
 fn hex(c: u32) -> D2D1_COLOR_F {
@@ -61,6 +63,7 @@ impl Sign {
             Sign::Camera => 0x30B0C7,
             Sign::Controls | Sign::Lock | Sign::Bin | Sign::Gear | Sign::Search => 0x8E8E93,
             Sign::Actions => 0xBF5AF2,
+            Sign::Phone => 0x30C759,
         })
     }
 }
@@ -191,6 +194,7 @@ pub fn glyph(dc: &ID2D1DeviceContext, sign: Sign, ink: &ID2D1SolidColorBrush, x:
             p.circle(-1.6, -1.6, 7.2, 2.1, b);
             p.line(4.3, 4.3, 8.3, 8.3, 2.4, b);
         }
+        Sign::Phone => phone(&p, b, 0.0, 0.0)?,
     }
     Ok(())
 }
@@ -211,7 +215,7 @@ mod tests {
         let mut all: Vec<Sign> = (0..snap::SPOTS.len() as u8).map(Sign::Place).collect();
         use Sign::*;
         all.extend([
-            Overview, Controls, Moon, Sun, Speaker, Muted, Display, Wifi, Bluetooth, Cup, Play, Next, Previous, Camera, Cast, Bell, Lock, Power, Restart, Leave, Bin, Gear, Timer, Note, Clipboard, Apps, Files, Actions, Search,
+            Overview, Controls, Moon, Sun, Speaker, Muted, Display, Wifi, Bluetooth, Cup, Play, Next, Previous, Camera, Cast, Bell, Lock, Power, Restart, Leave, Bin, Gear, Timer, Note, Clipboard, Apps, Files, Actions, Search, Phone,
         ]);
         let (across, cell) = (10u32, 84.0f32);
         let rows = (all.len() as u32).div_ceil(across);

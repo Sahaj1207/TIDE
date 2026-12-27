@@ -218,6 +218,14 @@ impl Sheet {
         }
     }
 
+    /// The window was dragged there, by its own glass.
+    pub fn dragged(&mut self, window: RECT) {
+        self.window = window;
+        if self.lens.is_some() && self.stage.is_none() {
+            self.render();
+        }
+    }
+
     /// Outside any borrow of the owner's, as it sends messages.
     pub fn take_keyboard(hwnd: HWND) {
         unsafe {

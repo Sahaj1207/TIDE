@@ -11,6 +11,8 @@ pub enum Act {
     OpenWith(String),
     /// Put the file itself on the clipboard, to paste in Explorer or a chat.
     CopyFile(String),
+    /// Phone Drop, with this in it.
+    Phone(String),
     CopyText(String),
     Properties(String),
     Terminal(String),
@@ -60,6 +62,7 @@ pub fn for_subject(s: &Subject) -> Vec<Action> {
             a("Open", "Enter", Act::Open),
             a("Show in Explorer", "Ctrl+Enter", Act::Reveal(path.into())),
             a("Open With\u{2026}", "", Act::OpenWith(path.into())),
+            a("Send to Phone", "Ctrl+Shift+P", Act::Phone(path.into())),
             a("Copy", "Ctrl+C", Act::CopyFile(path.into())),
             a("Copy Path", "Ctrl+Shift+C", Act::CopyText(path.into())),
             a("Properties", "Alt+Enter", Act::Properties(path.into())),
@@ -68,6 +71,7 @@ pub fn for_subject(s: &Subject) -> Vec<Action> {
             a("Open", "Enter", Act::Open),
             a("Show in Explorer", "Ctrl+Enter", Act::Reveal(path.into())),
             a("Open in Terminal", "", Act::Terminal(path.into())),
+            a("Send to Phone", "Ctrl+Shift+P", Act::Phone(path.into())),
             a("Copy", "Ctrl+C", Act::CopyFile(path.into())),
             a("Copy Path", "Ctrl+Shift+C", Act::CopyText(path.into())),
             a("Properties", "Alt+Enter", Act::Properties(path.into())),

@@ -9,7 +9,7 @@ use crate::kit::{rgba, Kit};
 use crate::menu::{self, Anchor, Pick, Row};
 use crate::menubar;
 use crate::system::{self, Ask, Song, Values};
-use crate::{elog, power};
+use crate::elog;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -62,7 +62,7 @@ enum Spot {
     Outputs,
     Overview,
     Cast,
-    Lock,
+    Phone,
     Settings,
 }
 
@@ -127,7 +127,7 @@ fn spots(display: bool) -> Vec<(Spot, Box4)> {
     v.push((Spot::Sound, (34.0, row(n) + 28.0, W - 68.0, 32.0)));
     v.push((Spot::Mute, (8.0, row(n) + 28.0, 26.0, 32.0)));
     v.push((Spot::Outputs, (W * 0.35, row(n) + 6.0, W * 0.65 - 8.0, 22.0)));
-    for (i, s) in [Spot::Overview, Spot::Cast, Spot::Lock, Spot::Settings].into_iter().enumerate() {
+    for (i, s) in [Spot::Overview, Spot::Cast, Spot::Phone, Spot::Settings].into_iter().enumerate() {
         v.push((s, (i as f32 * (U + G), row(n + 1), U, U)));
     }
     v
@@ -634,7 +634,7 @@ impl Control {
             let x = |i: usize| i as f32 * (U + G) + U / 2.0;
             overview_icon(&p, &fg, x(0), y);
             cast(&p, &fg, x(1), y)?;
-            padlock(&p, &fg, x(2), y)?;
+            phone(&p, &fg, x(2), y)?;
             crate::kit::gear(dc, &fg, m + x(3) * s, m + y * s, 12.0 * s);
 
             // Chosen with the keyboard.
@@ -783,6 +783,16 @@ pub fn bluetooth_icon(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Resu
     Ok(())
 }
 
+/// A phone, its screen's arrow pointing down into it.
+pub fn phone(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
+    p.ring(x - 6.6, y - 11.0, 13.2, 22.0, 3.6, 1.9, b);
+    p.line(x - 1.5, y - 7.9, x + 1.5, y - 7.9, 1.5, b);
+    p.line(x, y - 3.8, x, y + 4.6, 1.9, b);
+    p.line(x, y + 4.9, x - 3.0, y + 1.9, 1.9, b);
+    p.line(x, y + 4.9, x + 3.0, y + 1.9, 1.9, b);
+    Ok(())
+}
+
 /// A cup of coffee, for staying awake.
 pub fn cup(p: &Pen, b: &ID2D1SolidColorBrush, x: f32, y: f32) -> Result<()> {
     p.round(x - 8.5, y - 3.0, 13.0, 10.5, 3.4, b);
@@ -919,7 +929,10 @@ fn act(s: Spot) {
         }
         Spot::Overview => away(&crate::show_overview),
         Spot::Cast => away(&|| menubar::win_plus(VIRTUAL_KEY(b'K' as u16))),
-        Spot::Lock => away(&power::lock),
+        Spot::Phone => {
+            close(true);
+            crate::phonedrop::open();
+        }
         Spot::Settings => {
             close(false);
             crate::settings::open(crate::settings::GENERAL);

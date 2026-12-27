@@ -84,6 +84,16 @@ pub fn settings_icon(kit: &crate::kit::Kit, size: u32) -> windows::core::Result<
     Ok(if look.plain() { bgra } else { apply(&bgra, n, size, look) })
 }
 
+/// One of TIDE's own signs as an icon, `size` px, as icons look now.
+pub fn sign_icon(kit: &crate::kit::Kit, sign: crate::signs::Sign, size: u32) -> windows::core::Result<Vec<u8>> {
+    let look = now();
+    let n = if look.plain() { size } else { size.max(128) };
+    // The room around it that app icons have.
+    let (at, side) = (n as f32 * 0.04, n as f32 * 0.92);
+    let bgra = kit.pixels(n, n, |dc| crate::signs::icon(dc, sign, at, at, side))?;
+    Ok(if look.plain() { bgra } else { apply(&bgra, n, size, look) })
+}
+
 /// What an app's own picture is remembered by, if this is an app's icon.
 pub fn app_key(icon: &Icon) -> Option<String> {
     match icon {

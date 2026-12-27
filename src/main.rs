@@ -48,6 +48,7 @@ mod deskicons;
 mod dock;
 mod dockwin;
 mod drag;
+mod drops;
 mod extras;
 mod files;
 mod float;
@@ -63,7 +64,9 @@ mod login;
 mod look;
 mod menu;
 mod menubar;
+mod net;
 mod overview;
+mod phonedrop;
 mod power;
 mod prefs;
 mod qr;
@@ -139,6 +142,8 @@ const WM_WELCOME: u32 = WM_APP + 18;
 const WM_GLASS_LOST: u32 = WM_APP + 19;
 /// The wallpaper's colour is another one (shade.rs). 20 is `keys::WM_KEYS`.
 const WM_SHADE: u32 = WM_APP + 21;
+/// Phone Drop: opened or closed, and more on the stage (`phonedrop::test`).
+const WM_PHONE: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The PC's own values are looked at again after this long.
 const VALUES_AFTER_S: u64 = 20;
@@ -193,6 +198,8 @@ struct Bench {
 enum After {
     Do(commands::Do),
     Paste,
+    /// Send this file or folder to a phone.
+    Phone(String),
 }
 
 struct App {
@@ -393,6 +400,7 @@ fn repaint() {
     let now = palette(light);
     banner::set_palette(now);
     welcome::set_palette(now);
+    phonedrop::set_palette(now);
     with_app(|app| {
         let _ = app.bar.set_palette(now);
         if app.state == State::Shown {
@@ -427,6 +435,7 @@ fn use_liquid(on: bool) {
     switcher::set_liquid(on);
     look::set_liquid(on);
     welcome::set_liquid(on);
+    phonedrop::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
 
@@ -1180,6 +1189,10 @@ impl App {
             Act::OpenWith(path) => {
                 launch_with("rundll32.exe".to_string(), format!("shell32.dll,OpenAs_RunDLL {path}"));
             }
+            Act::Phone(path) => {
+                self.after = Some(After::Phone(path));
+                return Some(false);
+            }
             Act::CopyFile(path) => {
                 clips::put_file(self.hwnd, &path);
                 info!("copied a file");
@@ -1929,6 +1942,7 @@ fn close(restore_focus: bool) {
     match after {
         Some(After::Do(act)) => commands::run(act, front, staged),
         Some(After::Paste) if !staged => paste_into(front),
+        Some(After::Phone(path)) => phonedrop::send_path(&path),
         _ => {}
     }
 }
@@ -2010,6 +2024,7 @@ fn handle_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
     // Shortcuts that do an action straight away, as listed in the menu.
     let keys = match (vk, ctrl, shift, alt) {
         (VK_RETURN, true, false, false) => Some("Ctrl+Enter"),
+        (VIRTUAL_KEY(0x50), true, true, false) => Some("Ctrl+Shift+P"),
         (VK_RETURN, true, true, false) => Some("Ctrl+Shift+Enter"),
         (VK_RETURN, false, false, true) => Some("Alt+Enter"),
         (VK_RETURN, false, true, false) if with_app(|a| a.view == search::View::Clipboard).unwrap_or(false) => Some("Shift+Enter"),
@@ -2095,6 +2110,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             welcome::open(wparam.0 == 1);
             LRESULT(0)
         }
+        WM_PHONE => {
+            phonedrop::test(wparam.0);
+            LRESULT(0)
+        }
         WM_AFTER => {
             if let Some((Some(After::Do(act)), front, staged)) = with_app(|app| (app.after.take(), app.previous, app.stage.is_some())) {
                 commands::run(act, front, staged);
@@ -2133,6 +2152,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             let t = Instant::now();
+            phonedrop::end();
             extras::quit();
             menubar::quit();
             let bar = t.elapsed().as_millis();
@@ -2144,6 +2164,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 && !on_stage() {
+                phonedrop::end();
                 extras::quit();
                 taskbar::session_ends();
             }
@@ -2495,6 +2516,10 @@ fn dock_test(args: &[String]) -> Option<(usize, f32)> {
             "--dock-drop" => 11,
             "--dock-settings" => 12,
             "--dock-resize" => 13,
+            // Files held over it, and let go; the phone's icon clicked.
+            "--dock-files" => 14,
+            "--dock-files-drop" => 15,
+            "--dock-phone" => 16,
             _ => continue,
         };
         return Some((what, num(i)));
@@ -2598,6 +2623,9 @@ fn send_to_running(args: &[String]) -> bool {
             }
         } else if args.iter().any(|a| a == "--welcome") {
             PostMessageW(hwnd, WM_WELCOME, WPARAM(arg("--welcome").is_some_and(|v| v == "new") as usize), LPARAM(0));
+        } else if args.iter().any(|a| a == "--phone") {
+            let n = arg("--phone").and_then(|n| n.parse().ok()).unwrap_or(0);
+            PostMessageW(hwnd, WM_PHONE, WPARAM(n), LPARAM(0));
         } else if args.iter().any(|a| a == "--crash" || a == "--afresh") {
             // On the stage only, for the guard's test.
             if std::env::var_os("TIDE_ON_STAGE").is_some() {
@@ -2849,6 +2877,7 @@ fn main() -> windows::core::Result<()> {
                 switcher::start(&kit, dock_palette, dock_stage.clone())?;
                 look::start(&kit, dock_palette, dock_stage.clone())?;
                 welcome::start(&kit, dock_palette, dock_stage.clone());
+                phonedrop::start(&kit, dock_palette, dock_stage.clone());
                 if let Some(s) = &dock_stage {
                     snap::pretend(s.area);
                 }

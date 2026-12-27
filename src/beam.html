@@ -69,8 +69,10 @@ h2 button,h2 a{margin-left:auto;color:var(--blue);font-size:17px;font-weight:400
 .seen header{display:flex;align-items:center;padding:calc(env(safe-area-inset-top) + 8px) 8px 8px 18px;gap:10px}
 .seen header div{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
 .seen header button{height:44px;padding:0 12px;color:#0a84ff;font-weight:600}
-.seen figure{flex:1;min-height:0;margin:0;display:grid;place-items:center;-webkit-user-select:auto;user-select:auto}
-.seen figure>*{max-width:100%;max-height:100%;width:auto;height:auto;min-height:0;-webkit-touch-callout:default}
+.seen figure{flex:1;min-height:0;margin:0;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;-webkit-user-select:auto;user-select:auto}
+.seen figure::-webkit-scrollbar{display:none}
+.seen figure>div{flex:0 0 100%;scroll-snap-align:center;scroll-snap-stop:always;display:grid;place-items:center;min-width:0;min-height:0;height:100%}
+.seen figure>div>*{max-width:100%;max-height:100%;width:auto;height:auto;min-height:0;-webkit-touch-callout:default}
 .seen footer{padding:12px 18px calc(env(safe-area-inset-bottom) + 14px);text-align:center;font-size:15px;color:#aeaeb2;line-height:1.35}
 .seen footer a{display:block;color:#0a84ff;font-size:17px;padding:10px;margin-top:2px}
 .over{position:fixed;inset:0;background:var(--back);z-index:10;display:none;place-content:center;text-align:center;padding:0 40px}
@@ -133,6 +135,7 @@ const plural=(n,w)=>n+" "+w+(n===1?"":"s");
 const make=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
 
 /* ---- The line to the PC ---- */
+const born=Date.now().toString(36);
 let es,heard=0,over=false,first=true;
 function line(){
   if(es)es.close();
@@ -193,31 +196,51 @@ function entry(f){
   a.innerHTML='<svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.200" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="13" r="11.500" stroke-width="1.800"/><path d="M13 7.500v10.200M8.800 13.700l4.200 4.200 4.200-4.200"/></svg>';
   r.append(p,s,a);return r;
 }
+/* All pictures side by side, to swipe through; only the near ones are loaded. */
+let strip=[],near=-1;
 function look(f){
+  strip=files.filter(x=>card.get(x.i)&&card.get(x.i).pic);near=-1;
   const g=$("figure");g.textContent="";
-  let v;
-  if(isFilm(f.n)){v=make("video");v.controls=true;v.playsInline=true;v.src=link(f,"&v=1")}
-  else{v=make("img");v.src=link(f,"&v=1");v.alt=f.n}
-  g.append(v);$("seenname").textContent=f.n;
-  $("hint").textContent=isFilm(f.n)?"":ios?"Touch and hold the photo, then tap Save to Photos.":touch?"Touch and hold the photo to save it.":"";
-  $("keep").href=link(f);$("keep").textContent=(ios?"Save to Files":"Save")+" · "+size(f.s);
+  for(const x of strip)g.append(make("div"));
   $("seen").classList.add("up");
+  const at=strip.indexOf(f);g.scrollLeft=at*g.clientWidth;turn(at);
 }
+function turn(at){
+  if(at===near||!strip[at])return;
+  near=at;
+  [...$("figure").children].forEach((d,i)=>{
+    const x=strip[i],close=Math.abs(i-at)<2;
+    if(!close){d.textContent="";return}
+    if(!d.firstChild){
+      const film=isFilm(x.n),v=make(film?"video":"img");
+      if(film){v.controls=true;v.playsInline=true;v.preload="metadata"}else v.alt=x.n;
+      v.src=link(x,"&v=1");d.append(v);
+    }
+    if(i!==at&&d.firstChild.pause)d.firstChild.pause();
+  });
+  const f=strip[at],film=isFilm(f.n);
+  $("seenname").textContent=strip.length>1?at+1+" of "+strip.length:f.n;
+  $("hint").textContent=film?f.n:ios?"Touch and hold the photo, then tap Save to Photos.":touch?"Touch and hold the photo to save it.":f.n;
+  $("keep").href=link(f);$("keep").textContent=(ios?"Save to Files":"Save")+" · "+size(f.s);
+}
+$("figure").onscroll=()=>{const g=$("figure");turn(Math.round(g.scrollLeft/g.clientWidth))};
 $("shut").onclick=()=>{$("seen").classList.remove("up");$("figure").textContent=""};
 
 /* ---- To the PC ---- */
 const all=[],BIG=48e6;
+let run=0;
 let speed=0,mark=null,shown=0,pace;
 $("pick").onclick=()=>unlock();
 $("pick").onchange=e=>{
   const list=[...e.target.files];e.target.value="";
   if(!list.length)return;
-  if(all.every(u=>u.state!=="wait"&&u.state!=="go")){all.length=0;shown=0;speed=0}
+  if(all.every(u=>u.state!=="wait"&&u.state!=="go")){all.length=0;shown=0;speed=0;run++;for(const e of $("rows").children)e.remove()}
   for(const f of list)all.push({f,key:f.name+"|"+f.size+"|"+f.lastModified,state:"wait",have:0,tries:0,at:0});
   $("mine").hidden=false;blank();next();paint();scrollTo({top:0,behavior:"smooth"});
 };
 $("stop").onclick=()=>{
-  for(const u of all)if(u.state==="wait"||u.state==="go"){u.state="off";if(u.xhr)u.xhr.abort();if(u.id)fetch(root+"/stop/"+u.id+"?p="+me,{method:"POST"}).catch(()=>{})}
+  for(const u of all)if(u.state==="wait"||u.state==="go"){u.state="off";if(u.xhr)u.xhr.abort()}
+  fetch(root+"/stop?p="+me+"&b="+born+run,{method:"POST"}).catch(()=>{});
   next();paint();
 };
 function next(){
@@ -250,7 +273,7 @@ async function send(u){
   const mine=()=>u.state==="go";
   try{
     const f=u.f;
-    let r=await ask(u,"POST","/up?p="+me+"&k="+encodeURIComponent(u.key)+"&n="+encodeURIComponent(f.name||"File")+"&s="+f.size+"&m="+(f.lastModified||0));
+    let r=await ask(u,"POST","/up?p="+me+"&b="+born+run+"&c="+all.filter(u=>u.state!=="off"&&u.state!=="bad").length+"&z="+all.reduce((n,u)=>n+(u.state!=="off"&&u.state!=="bad"?u.f.size:0),0)+"&k="+encodeURIComponent(u.key)+"&n="+encodeURIComponent(f.name||"File")+"&s="+f.size+"&m="+(f.lastModified||0));
     if(!mine())return;
     if(r.status!==200)return fail(u,r);
     u.id=r.j.id;u.have=r.j.have;
