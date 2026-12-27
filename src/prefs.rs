@@ -25,6 +25,8 @@ pub struct Prefs {
     /// Minimized windows go into their app's icon, not beside the divider.
     pub into_icon: bool,
     pub menu_bar: bool,
+    /// Background apps' icons are in it.
+    pub extras: bool,
     pub percent: bool,
     pub date: bool,
     pub seconds: bool,
@@ -116,8 +118,8 @@ const PRESETS: [Theme; YOURS] = [
 ];
 
 /// Every setting's name, as in the file and `tide --set NAME VALUE`.
-pub const NAMES: [&str; 34] = [
-    "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
+pub const NAMES: [&str; 35] = [
+    "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "extras", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
     "overview", "corner", "snap", "gaps", "clips", "icons", "color", "deskicons", "widgets", "wclock", "wcalendar", "wbattery", "wmusic", "wpc",
 ];
 
@@ -134,6 +136,7 @@ impl Default for Prefs {
             dots: true,
             into_icon: false,
             menu_bar: true,
+            extras: true,
             percent: false,
             date: true,
             seconds: false,
@@ -173,6 +176,7 @@ impl Prefs {
             "dots" => b(self.dots),
             "intoicon" => b(self.into_icon),
             "menubar" => b(self.menu_bar),
+            "extras" => b(self.extras),
             "percent" => b(self.percent),
             "date" => b(self.date),
             "seconds" => b(self.seconds),
@@ -236,6 +240,7 @@ impl Prefs {
             "dots" => self.dots = on,
             "intoicon" => self.into_icon = on,
             "menubar" => self.menu_bar = on,
+            "extras" => self.extras = on,
             "percent" => self.percent = on,
             "date" => self.date = on,
             "seconds" => self.seconds = on,

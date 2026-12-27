@@ -213,6 +213,23 @@ pub fn paint(surface: &CompositionDrawingSurface, f: impl FnOnce(&ID2D1DeviceCon
     }
 }
 
+/// Draw a background app's icon `side` px across with its middle at
+/// (cx, cy), a one-coloured one in `ink`.
+pub fn small_icon(dc: &ID2D1DeviceContext, p: &crate::extras::Picture, cx: f32, cy: f32, side: f32, ink: &D2D1_COLOR_F) -> Result<()> {
+    let px = p.inked([ink.r, ink.g, ink.b, ink.a]);
+    let what = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+    // Its own size if that's it, and sharp; else made to fit.
+    let own = (p.size as f32 - side).abs() < 1.0;
+    let side = if own { p.size as f32 } else { side };
+    let (l, t) = ((cx - side / 2.0).round(), (cy - side / 2.0).round());
+    unsafe {
+        let b = dc.CreateBitmap2(D2D_SIZE_U { width: p.size, height: p.size }, Some(px.as_ptr() as *const _), p.size * 4, &what)?;
+        let how = if own { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+        dc.DrawBitmap2(&b, Some(&D2D_RECT_F { left: l, top: t, right: l + side, bottom: t + side }), 1.0, how, None, None);
+    }
+    Ok(())
+}
+
 /// Draw only what's inside `part` (px) again; the rest stays. `f` draws as
 /// if it drew everything.
 pub fn paint_part(surface: &CompositionDrawingSurface, part: RECT, f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {

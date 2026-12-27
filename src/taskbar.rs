@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, ShowWindow, ShowWindowAsync, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, QS_SENDMESSAGE, SW_HIDE, SW_SHOWNA};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, ShowWindow, ShowWindowAsync, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, QS_SENDMESSAGE, SW_HIDE, SW_SHOWNA};
 
 fn file() -> PathBuf {
     crate::index::usage_path().with_file_name("taskbar.tsv")
@@ -75,7 +75,7 @@ fn note(f: impl FnOnce(&mut State)) {
 fn trays() -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
-        let main = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null());
+        let main = crate::standin::real_tray();
         if main.0 != 0 {
             out.push(main);
         }
@@ -197,6 +197,11 @@ static SETTING: AtomicU8 = AtomicU8::new(GO);
 const WAIT: u8 = 0;
 const GO: u8 = 1;
 const STOP: u8 = 2;
+
+/// Do `job` once all that's under way with the taskbar is done.
+pub fn then(job: fn()) {
+    next(job);
+}
 
 fn next(job: fn()) {
     let mut going = GOING.lock().unwrap_or_else(|e| e.into_inner());

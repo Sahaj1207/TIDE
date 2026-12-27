@@ -190,6 +190,13 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// The program a window belongs to, lower case.
+pub fn program_of(hwnd: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    process_facts(pid).0
+}
+
 /// A process's program (lower case) and, for a packaged app (from the
 /// Store or an MSIX), its app id, which its windows don't carry themselves.
 fn process_facts(pid: u32) -> (Option<String>, Option<String>) {

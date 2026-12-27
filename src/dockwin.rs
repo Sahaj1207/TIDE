@@ -1753,6 +1753,7 @@ pub fn set_taskbar(hide: bool) {
             let _ = KillTimer(hwnd, TASKBAR_TIMER);
         }
         crate::taskbar::set(hide);
+        crate::extras::follow();
     }
 }
 
@@ -1803,6 +1804,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // Explorer restarted: its taskbar is back.
         if with_dock(|d| d.stage.is_none()).unwrap_or(false) {
             crate::taskbar::again();
+            crate::extras::follow();
         }
         return LRESULT(0);
     }
@@ -1814,6 +1816,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
             }
             HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => {
+                crate::standin::check();
                 with_dock(|d| d.activated(other));
                 SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
             }
@@ -1998,6 +2001,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_TIMER if wparam.0 == TASKBAR_TIMER => {
             crate::taskbar::keep_hidden();
+            crate::standin::check();
+            crate::extras::prune();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == REFRESH_TIMER => {

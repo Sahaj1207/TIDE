@@ -12,7 +12,8 @@
 //! Its height (28 pt) comes from the recording in docs/mac-dock-research.md.
 
 use crate::dockwin::{self, StageView};
-use crate::kit::{paint, rgba, Kit};
+use crate::extras::{self, Button, Extra, Press};
+use crate::kit::{paint, rgba, small_icon, Kit};
 use crate::menu::{self, Anchor, Pick, Row};
 use crate::prefs::{self, Prefs};
 use crate::signs::{self, Sign};
@@ -21,6 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::sync::Arc;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::Vector2;
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler};
@@ -52,7 +54,12 @@ const WM_BAR_LIGHT: u32 = WM_APP + 54;
 pub const WM_BAR_TEST: u32 = WM_APP + 52;
 /// Explorer said where the bar goes (`ROOM`).
 const WM_BAR_ROOM: u32 = WM_APP + 55;
+/// Background apps' icons changed.
+const WM_BAR_EXTRAS: u32 = WM_APP + 56;
 const CLOCK_TIMER: usize = 1;
+/// Icons can change many times a second: drawn this often at most.
+const EXTRAS_TIMER: usize = 2;
+const EXTRAS_MS: u32 = 60;
 const ABN_POSCHANGED: usize = 1;
 
 /// Points.
@@ -63,6 +70,10 @@ const PAD: f32 = 10.0;
 const ICON_PAD: f32 = 8.0;
 const EDGE: f32 = 10.0;
 const HOT_H: f32 = 23.0;
+/// Between the menus and the icons, at least.
+const GAP: f32 = 24.0;
+/// The arrow before the background apps.
+const ARROW: f32 = 9.0;
 /// The bar's text turns black over a wallpaper brighter than this.
 const BRIGHT: f32 = 0.62;
 
@@ -102,6 +113,9 @@ mod cmd {
     pub const GO: u32 = 200;
     /// 300 on: the app's windows.
     pub const WINDOW: u32 = 300;
+    pub const BAR_SETTINGS: u32 = 45;
+    /// 100000 on: background apps, by their number.
+    pub const EXTRA: u32 = 100_000;
 }
 
 /// Window > Move & Resize, as a Mac has it.
@@ -187,6 +201,10 @@ enum Slot {
     Clock,
     /// Only while one runs.
     Timer,
+    /// A background app's icon, by its number.
+    Extra(u32),
+    /// The arrow, with the background apps that aren't in the bar.
+    More,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -246,13 +264,20 @@ struct Bar {
     clock: String,
     net: Net,
     power: Option<Power>,
+    /// Background apps, and how often they've changed.
+    extras: Vec<Extra>,
+    extras_change: u32,
+    /// Those behind the arrow, as last drawn.
+    behind: Vec<Extra>,
+    /// The icon being pressed, and with which button.
+    held: Option<(u32, Button)>,
     /// Each slot's left and width, px.
     slots: Vec<(Slot, f32, f32)>,
     open: Option<Slot>,
     /// What a menu's choice acts on: the app that was in front.
     target: Front,
     /// To repaint only for a change.
-    painted: Option<(String, String, Net, Option<Power>, Option<Slot>, bool, i32, Option<String>)>,
+    painted: Option<(String, String, Net, Option<Power>, Option<Slot>, bool, i32, Option<String>, u32)>,
 }
 
 thread_local! {
@@ -295,7 +320,7 @@ pub fn set_shown(on: bool) {
 fn make(kit: Kit, stage: Option<Rc<StageView>>) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(bar_proc), hInstance: instance.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
+        RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(bar_proc), hInstance: instance.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("TIDE Menu Bar"), WS_POPUP, 0, 0, 1, 1, None, None, instance, None);
         if hwnd.0 == 0 {
             return Err(windows::core::Error::from_win32());
@@ -319,16 +344,22 @@ fn make(kit: Kit, stage: Option<Rc<StageView>>) -> Result<()> {
             clock: String::new(),
             net: Net::Off,
             power: None,
+            extras: Vec::new(),
+            extras_change: 0,
+            behind: Vec::new(),
+            held: None,
             slots: Vec::new(),
             open: None,
             target: Front::default(),
             painted: None,
         };
         BAR.with(|b| *b.borrow_mut() = Some(bar));
+        extras::tell(hwnd, WM_BAR_EXTRAS);
         let staged = with(|b| {
             b.place();
             b.look_at_wallpaper();
             b.look_at_system();
+            b.look_at_extras();
             b.paint();
             b.stage.is_some()
         })
@@ -359,6 +390,7 @@ pub fn quit() {
     // Dropped outside the borrow: destroying the window sends messages.
     let bar = BAR.with(|b| b.borrow_mut().take());
     if let Some(bar) = bar {
+        extras::tell(HWND(0), 0);
         unsafe {
             ShowWindow(bar.hwnd, SW_HIDE);
             if bar.appbar {
@@ -381,8 +413,13 @@ pub fn set_liquid(on: bool) {
 
 /// The settings changed.
 pub fn changed(was: Prefs, p: Prefs) {
-    if was.menu_bar != p.menu_bar {
-        return set_shown(p.menu_bar);
+    if (was.menu_bar, was.extras) != (p.menu_bar, p.extras) {
+        set_shown(p.menu_bar);
+        with(|b| {
+            b.look_at_extras();
+            b.paint();
+        });
+        extras::follow();
     }
     let mine = |p: &Prefs| (p.percent, p.date, p.seconds, p.clock);
     if mine(&was) != mine(&p) {
@@ -674,6 +711,14 @@ impl Bar {
         self.dark_text = light > BRIGHT;
     }
 
+    fn look_at_extras(&mut self) {
+        let now = if prefs::get().extras { extras::list() } else { Vec::new() };
+        // A new name alone (a meter says it every second) isn't drawn.
+        let same = now.len() == self.extras.len() && now.iter().zip(&self.extras).all(|(a, b)| a.id == b.id && a.kept == b.kept && Arc::ptr_eq(&a.picture, &b.picture));
+        self.extras_change = self.extras_change.wrapping_add(!same as u32);
+        self.extras = now;
+    }
+
     fn look_at_system(&mut self) {
         // The stage always shows the same: its screenshots get shared.
         if self.stage.is_some() {
@@ -724,7 +769,7 @@ impl Bar {
 
     fn paint(&mut self) {
         let left = timer::left().map(|t| t.0);
-        let now = (self.front.name.clone(), self.clock.clone(), self.net, self.power, self.open, self.dark_text, self.window.right - self.window.left, left.clone());
+        let now = (self.front.name.clone(), self.clock.clone(), self.net, self.power, self.open, self.dark_text, self.window.right - self.window.left, left.clone(), self.extras_change);
         if self.painted.as_ref() == Some(&now) || self.window.right <= self.window.left {
             return;
         }
@@ -770,6 +815,18 @@ impl Bar {
             let wide = word(&t.replace(|c: char| c.is_ascii_digit(), "0"))?.1;
             right.push((Slot::Timer, Some(l), icon(15.0) + wide + 4.0 * s));
         }
+        // Background apps: as many as there's room for beside the menus, the
+        // arrow and all others behind it.
+        let one = icon(16.0);
+        let taken = |v: &[(Slot, Option<IDWriteTextLayout>, f32)]| v.iter().map(|x| x.2).sum::<f32>();
+        let room = w - taken(&left) - taken(&right) - (2.0 * EDGE + GAP) * s - icon(ARROW);
+        let (shown, behind) = divide(&self.extras, (room / one).max(0.0) as usize);
+        // The first is the leftmost.
+        right.extend(shown.iter().rev().map(|e| (Slot::Extra(e.id), None, one)));
+        if !behind.is_empty() {
+            right.push((Slot::More, None, icon(ARROW)));
+        }
+        self.behind = behind;
         let mut drawn: Vec<(Slot, Option<IDWriteTextLayout>, f32, f32)> = Vec::new();
         let mut x = EDGE * s;
         for (slot, l, sw) in left {
@@ -782,11 +839,13 @@ impl Bar {
             drawn.push((slot, l, x, sw));
         }
         self.slots = drawn.iter().map(|d| (d.0, d.2, d.3)).collect();
+        self.say_where();
         let surface = self.kit.surface(w, h)?;
         let (net, power, open) = (self.net, self.power, self.open);
         let tone = if self.dark_text { 0.0 } else { 1.0 };
         paint(&surface, |dc| unsafe {
-            let ink = dc.CreateSolidColorBrush(&rgba(tone, tone, tone, if tone == 0.0 { 0.88 } else { 0.98 }), None)?;
+            let colour = rgba(tone, tone, tone, if tone == 0.0 { 0.88 } else { 0.98 });
+            let ink = dc.CreateSolidColorBrush(&colour, None)?;
             let faint = dc.CreateSolidColorBrush(&rgba(tone, tone, tone, 0.38), None)?;
             let hot = dc.CreateSolidColorBrush(&rgba(tone, tone, tone, if tone == 0.0 { 0.12 } else { 0.24 }), None)?;
             for (slot, text, x, sw) in &drawn {
@@ -813,6 +872,17 @@ impl Bar {
                         dc.DrawLine(D2D_POINT_2F { x: x + d, y: y + d }, D2D_POINT_2F { x: x + d + 3.4 * s, y: y + d + 3.4 * s }, &ink, 1.9 * s, None);
                     }
                     Slot::Controls => controls_icon(dc, &ink, cx, cy, s),
+                    Slot::Extra(id) => {
+                        if let Some(e) = shown.iter().find(|e| e.id == *id) {
+                            small_icon(dc, &e.picture, cx, cy, 16.0 * s, &colour)?;
+                        }
+                    }
+                    Slot::More => {
+                        let (across, down) = (4.2 * s, 2.2 * s);
+                        for side in [-1.0f32, 1.0] {
+                            dc.DrawLine(D2D_POINT_2F { x: cx + side * across, y: cy - down }, D2D_POINT_2F { x: cx - side * 0.35 * s, y: cy + down }, &ink, 1.6 * s, None);
+                        }
+                    }
                     Slot::Timer => {
                         signs::glyph(dc, Sign::Timer, &ink, x + (ICON_PAD + 7.5) * s, cy, 0.68 * s)?;
                         if let Some(l) = text {
@@ -829,6 +899,16 @@ impl Bar {
             Ok(())
         })?;
         self.content.SetBrush(&self.kit.picture(&surface)?)
+    }
+
+    /// Apps may ask where their icon is, to open beside it.
+    fn say_where(&self) {
+        if self.extras.is_empty() {
+            return;
+        }
+        let place = |slot: Slot| self.slots.iter().find(|x| x.0 == slot).map(|(_, x, w)| RECT { left: self.window.left + *x as i32, top: self.window.top, right: self.window.left + (x + w) as i32, bottom: self.window.bottom });
+        let at: Vec<(u32, RECT)> = self.extras.iter().filter_map(|e| Some((e.id, place(Slot::Extra(e.id)).or(place(Slot::More))?))).collect();
+        extras::placed(&at);
     }
 
     fn slot_at(&self, x: f32) -> Option<Slot> {
@@ -928,7 +1008,14 @@ impl Bar {
                     Row::item("Stop Timer", cmd::STOP),
                 ]
             }
-            Slot::Search | Slot::Controls | Slot::Clock => return None,
+            Slot::More => {
+                extras::prune();
+                let newest = |e: &Extra| self.extras.iter().find(|n| n.id == e.id).unwrap_or(e).clone();
+                let mut rows: Vec<Row> = self.behind.iter().map(newest).map(|e| Row::icon(e.name.clone(), cmd::EXTRA + e.id, e.picture.clone())).collect();
+                rows.extend([Row::Line, Row::item("Menu Bar Settings…", cmd::BAR_SETTINGS)]);
+                rows
+            }
+            Slot::Search | Slot::Controls | Slot::Clock | Slot::Extra(_) => return None,
         };
         let (_, x, _) = *self.slots.iter().find(|(s, _, _)| *s == slot)?;
         self.open = Some(slot);
@@ -936,6 +1023,17 @@ impl Bar {
         let at = Anchor::Below(self.window.left + x as i32, self.window.bottom + (3.0 * self.scale) as i32);
         Some((rows, at, self.scale))
     }
+}
+
+/// Which icons stand in the bar when there's room for `most`, and which are
+/// behind the arrow.
+fn divide(all: &[Extra], most: usize) -> (Vec<Extra>, Vec<Extra>) {
+    let (mut shown, mut behind): (Vec<Extra>, Vec<Extra>) = all.iter().cloned().partition(|e| e.kept);
+    if shown.len() > most {
+        let rest = shown.split_off(most);
+        behind.splice(0..0, rest);
+    }
+    (shown, behind)
 }
 
 /// TIDE's mark: three waves.
@@ -1096,6 +1194,29 @@ fn act(slot: Slot, pressed: bool) {
     }
 }
 
+/// An icon is pressed, or let go. It's lit meanwhile.
+fn hold(what: Option<(u32, Button)>) {
+    let had = with(|b| {
+        let had = b.held;
+        if had != what {
+            b.held = what;
+            b.open = what.map(|h| Slot::Extra(h.0));
+            b.paint();
+        }
+        (b.hwnd, had)
+    });
+    if let Some((hwnd, had)) = had {
+        unsafe {
+            if what.is_some() {
+                // So it's heard of wherever the button comes up.
+                SetCapture(hwnd);
+            } else if had.is_some() && GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+        }
+    }
+}
+
 /// Control Center opened or closed: its button stays lit meanwhile.
 pub fn controls_open(on: bool) {
     with(|b| {
@@ -1166,6 +1287,8 @@ fn on_pick(p: Pick) {
         cmd::MINUTE => timer::add(60),
         cmd::MINUTES => timer::add(300),
         cmd::STOP => timer::stop(),
+        cmd::BAR_SETTINGS => crate::settings::open(crate::settings::MENU_BAR),
+        id if id >= cmd::EXTRA => extras::click(id - cmd::EXTRA, if menu::by_right() { Button::Right } else { Button::Left }),
         x if x == cmd::RESTART + cmd::SURE => power::end(power::End::Restart),
         x if x == cmd::SHUT_DOWN + cmd::SURE => power::end(power::End::ShutDown),
         x if x == cmd::LOG_OUT + cmd::SURE => power::end(power::End::LogOut),
@@ -1205,9 +1328,28 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         // What's in front stays so: Search, clicked shut by its icon, would
         // have closed by itself first, and then come up again.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             let (x, _) = crate::mouse(lparam);
             let slot = with(|b| b.slot_at(x)).flatten();
+            let (button, twice) = match msg {
+                WM_LBUTTONDOWN => (Button::Left, false),
+                WM_LBUTTONDBLCLK => (Button::Left, true),
+                WM_RBUTTONDOWN => (Button::Right, false),
+                WM_RBUTTONDBLCLK => (Button::Right, true),
+                WM_MBUTTONDOWN => (Button::Middle, false),
+                _ => (Button::Middle, true),
+            };
+            if let Some(Slot::Extra(id)) = slot {
+                crate::put_search_away();
+                crate::control::close(true);
+                menu::close(true);
+                hold(Some((id, button)));
+                extras::press(id, button, if twice { Press::Double } else { Press::Down });
+                return LRESULT(0);
+            }
+            if button == Button::Middle || (button == Button::Right && slot != Some(Slot::More)) {
+                return LRESULT(0);
+            }
             if slot != Some(Slot::Search) {
                 crate::put_search_away();
             }
@@ -1218,6 +1360,38 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 Some(slot) => act(slot, true),
                 None => menu::close(true),
             }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let button = match msg {
+                WM_LBUTTONUP => Button::Left,
+                WM_RBUTTONUP => Button::Right,
+                _ => Button::Middle,
+            };
+            if let Some((id, _)) = with(|b| b.held).flatten().filter(|h| h.1 == button) {
+                let (x, y) = crate::mouse(lparam);
+                let over = with(|b| b.slot_at(x) == Some(Slot::Extra(id)) && y >= 0.0 && y < (b.window.bottom - b.window.top) as f32).unwrap_or(false);
+                hold(None);
+                if over {
+                    extras::press(id, button, Press::Up);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            hold(None);
+            LRESULT(0)
+        }
+        WM_BAR_EXTRAS => {
+            SetTimer(hwnd, EXTRAS_TIMER, EXTRAS_MS, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == EXTRAS_TIMER => {
+            let _ = KillTimer(hwnd, EXTRAS_TIMER);
+            with(|b| {
+                b.look_at_extras();
+                b.paint();
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1326,6 +1500,18 @@ mod tests {
         // A square picture on a wide screen: cut at the top and bottom.
         let (a, b) = strip_rows((1000.0, 1000.0), (2000.0, 1000.0), 100.0);
         assert!((a - 0.25).abs() < 1e-6 && (b - 0.30).abs() < 1e-6);
+    }
+
+    #[test]
+    fn icons_without_room_go_behind_the_arrow() {
+        let e = |id, kept| Extra { id, kept, ..Extra::blank() };
+        let all = [e(1, true), e(2, false), e(3, true), e(4, true)];
+        let ids = |v: &[Extra]| v.iter().map(|e| e.id).collect::<Vec<_>>();
+        let (shown, behind) = divide(&all, 9);
+        assert_eq!((ids(&shown), ids(&behind)), (vec![1, 3, 4], vec![2]));
+        let (shown, behind) = divide(&all, 2);
+        assert_eq!((ids(&shown), ids(&behind)), (vec![1, 3], vec![4, 2]));
+        assert_eq!(divide(&all, 0).1.len(), 4);
     }
 
     #[test]

@@ -46,6 +46,7 @@ mod deskicons;
 mod dock;
 mod dockwin;
 mod drag;
+mod extras;
 mod files;
 mod float;
 mod glass;
@@ -70,6 +71,7 @@ mod signs;
 mod snap;
 mod spring;
 mod stage;
+mod standin;
 mod style;
 mod system;
 mod taskbar;
@@ -2075,6 +2077,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             let t = Instant::now();
+            extras::quit();
             menubar::quit();
             let bar = t.elapsed().as_millis();
             dockwin::quit();
@@ -2085,6 +2088,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 && !on_stage() {
+                extras::quit();
                 taskbar::session_ends();
             }
             LRESULT(0)
@@ -2757,7 +2761,11 @@ fn main() -> windows::core::Result<()> {
                 }
                 overview::set_corner(prefs::get().corner);
                 widgets::start(&kit, dock_palette, dock_stage.clone());
+                if stage_mode {
+                    extras::pretend();
+                }
                 menubar::start(&kit, dock_stage, prefs::get().menu_bar);
+                extras::follow();
                 deskicons::follow();
                 Ok(())
             })();

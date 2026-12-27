@@ -10,7 +10,7 @@ use crate::dockwin::{self, StageView};
 use crate::kit::{paint, rgba, Kit, ShadowShape};
 use crate::menu::{self, Anchor, Pick, Row};
 use crate::prefs::{self, Prefs};
-use crate::{elog, info, login, taskbar, Pump};
+use crate::{elog, extras, info, login, taskbar, Pump};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -38,7 +38,7 @@ const SECTIONS: [&str; 7] = ["General", "Appearance", "Dock", "Menu Bar", "Windo
 pub const GENERAL: usize = 0;
 const LOOKS: usize = 1;
 pub const DOCK: usize = 2;
-const MENU_BAR: usize = 3;
+pub const MENU_BAR: usize = 3;
 const WINDOWS: usize = 4;
 pub const DESKTOP: usize = 5;
 
@@ -233,6 +233,13 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
                 when(p.menu_bar, line("seconds", "Show seconds", switch("seconds"))),
             ],
             vec![when(p.menu_bar, line("percent", "Show battery percentage", switch("percent")))],
+            {
+                let note = if f.taskbar { "Apps that keep running without a window." } else { "They\u{2019}re on the Windows taskbar while that shows." };
+                vec![
+                    when(p.menu_bar && f.taskbar, noted("extras", "Show background apps", note, switch("extras"))),
+                    when(p.menu_bar && f.taskbar && p.extras, noted("kept", "Apps that stay in view", "The others are behind the arrow.", Control::Button("Choose…"))),
+                ]
+            },
         ],
         WINDOWS => {
             let keys = match p.overview {
@@ -331,6 +338,8 @@ struct Window {
     tracking: bool,
     /// The slider being dragged.
     dragging: Option<&'static str>,
+    /// The background apps to choose from: program, name, in the bar.
+    apps: Vec<(String, String, bool)>,
     /// Whose choices are open.
     choosing: Option<&'static str>,
     /// Switches on their way: how far on, 0 to 1.
@@ -503,6 +512,11 @@ pub fn set(name: &str, value: f32, dragging: bool) {
         "login" if !staged() => login::set_tide(value == 1.0),
         "taskbar" => dockwin::set_taskbar(value == 1.0),
         "defaults" => change(Prefs::default(), false),
+        "kept" => {
+            if let Some((app, _, on)) = with(|w| w.apps.get(value as usize).cloned()).flatten() {
+                extras::keep(&app, !on);
+            }
+        }
         "theme" => {
             if let Some(t) = prefs::theme(value as usize) {
                 change(prefs::get().dressed(t), dragging);
@@ -580,6 +594,7 @@ fn make(kit: &Kit, palette: Palette, stage: Option<Rc<StageView>>) -> Result<Win
             over_lights: false,
             tracking: false,
             dragging: None,
+            apps: Vec::new(),
             choosing: None,
             knobs: HashMap::new(),
             samples: RefCell::new(None),
@@ -1110,6 +1125,15 @@ impl Window {
                         Some(Act::Set(l.name, k as f32, false))
                     }
                     Control::Button(_) if l.name == "quit" => Some(Act::Quit),
+                    Control::Button(_) if l.name == "kept" => {
+                        self.choosing = Some(l.name);
+                        self.apps = extras::apps();
+                        let mut rows: Vec<Row> = self.apps.iter().enumerate().map(|(k, a)| Row::check(a.1.clone(), 1 + k as u32, a.2)).collect();
+                        if rows.is_empty() {
+                            rows.push(Row::off("No background apps now"));
+                        }
+                        Some(Act::Choose(rows, self.over(i, "", 0), self.scale))
+                    }
                     Control::Button(_) => {
                         self.choosing = Some(l.name);
                         let rows = vec![Row::Title("Put every setting back as it came?".into()), Row::Line, Row::item("Reset", 1), Row::item("Cancel", 0)];
@@ -1332,10 +1356,10 @@ mod tests {
         for name in prefs::NAMES {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        for name in ["login", "taskbar", "defaults", "quit", "theme"] {
+        for name in ["login", "taskbar", "defaults", "quit", "theme", "kept"] {
             assert_eq!(lines.iter().filter(|l| l.name == name).count(), 1, "{name}");
         }
-        assert_eq!(lines.len(), prefs::NAMES.len() + 5);
+        assert_eq!(lines.len(), prefs::NAMES.len() + 6);
     }
 
     #[test]

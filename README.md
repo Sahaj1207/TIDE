@@ -11,7 +11,8 @@ What sets it apart:
   "left half", "dark mode", "timer 10 min tea" are done as they're typed.
 - **Live glass.** It bends and colours what's really behind it, as it moves.
 - **Measured, not guessed.** Sizes and timings come from a real MacBook.
-- **Light.** Under 100 MB for everything, nothing running while it's still.
+- **Light.** About 50 MB for everything with Frosted glass, nothing running
+  while it's still.
 - **Private.** No account, no network. What you copy is kept in memory only,
   and only if you ask.
 - **Yours to dress.** Six themes, four icon styles, any picture for any app,
@@ -152,6 +153,13 @@ What sets it apart:
 - Wi-Fi or Ethernet, battery (with its percentage if wanted), a running
   timer, search, Control Center and the clock (date, seconds, 12 or 24
   hours). The clock opens Windows' calendar and notifications.
+- Background apps' icons, as a Mac's menu extras, while Windows' taskbar is
+  hidden. Those Windows keeps on its taskbar stand in the bar; the others,
+  and any there's no room for, are behind an arrow, by name. Every click
+  goes to the app as the taskbar would send it. Icons of one colour are
+  drawn in the bar's own ink; coloured ones keep their colours. Explorer
+  hears everything too, so its taskbar has them all when TIDE quits. An app
+  that doesn't tell its icon again when asked shows it at its next start.
 - With one menu open, pointing at another title opens that one. Arrows,
   Enter and Esc work in every menu.
 
@@ -224,7 +232,7 @@ works at once and is saved; Reset puts it all back.
   waits at the edge, what an app wanting attention does, the launch
   bounce, dots, minimizing into the app's icon.
 - Menu Bar: shown or not, date, seconds, 12 or 24 hours, battery
-  percentage.
+  percentage, background apps and which of them stay in view.
 - Windows: the keys and the corner that show every window, the keys for
   places, margins.
 - Desktop: matching the icons there, and which widgets.
@@ -245,6 +253,13 @@ works at once and is saved; Reset puts it all back.
   companies' icon plug-ins into it: both leave with the helper, and a
   plug-in that crashes can't take TIDE along.
 - A few seconds after Search closes, what it kept only to be quick goes.
+- TIDE draws on the processor, which takes far less memory than a graphics
+  driver and is as quick for things this small. Only Liquid glass uses the
+  graphics card, and lets it go when Frosted is chosen.
+- If the graphics driver restarts, the glass is made anew. If TIDE itself
+  ever crashes, a small second TIDE that waits for just that puts Windows'
+  taskbar back and starts TIDE again (not if it crashes within a minute of
+  its start).
 - Motion goes by when the display really showed each frame, not by when
   the thread got to it, and TIDE asks Windows not to slow it down as
   background work. Each run of motion logs its late frames.
@@ -261,9 +276,9 @@ works at once and is saved; Reset puts it all back.
 | Searching | under 1 ms per keystroke (157 apps, 50 Settings pages) |
 | Finding files | ~40 ms by name, then ~30 ms more by contents, off the window's thread |
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
-| Memory | ~90 MB with everything running, and back to it a few seconds after Search closes, whatever was looked at; 31 MB of it is the graphics driver |
+| Memory (private) | ~50 MB with Frosted glass, 52 MB after using all of it (0.10: 135 and 154 MB); 123 to 139 MB with Liquid glass, which needs the graphics card |
 | The helper, only while Search is open | ~43 MB, gone 4 s after |
-| The program | 1.6 MB; the setup 5.5 MB with FLOAT in it |
+| The program | 1.9 MB; the setup 5.6 MB with FLOAT in it |
 | Start, all of TIDE | ~380 ms; ~150 ms of it the Dock and the Menu Bar |
 | CPU, Dock hidden | ~0.2% of one core |
 | CPU, Dock out | under 1% of one core over a still desktop, more when things move behind it |
@@ -343,6 +358,9 @@ stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 - `src/welcome.rs`: the first start's welcome
 - `src/power.rs`: sleep, lock, restart, shut down, log out
 - `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back
+- `src/standin.rs`: stands in for the hidden taskbar, so background apps' icons reach TIDE, and passes all on to Explorer (tested on a desktop of its own)
+- `src/extras.rs`: background apps' icons: names, pictures, which stay in view, clicks (unit-tested)
+- `src/guard.rs`: the second TIDE that puts things right after a crash (unit-tested)
 - `src/tasks.rs`: open app windows, kept apps, the taskbar's pins, bringing windows forward
 - `src/style.rs`: the tile and the four icon styles (unit-tested)
 - `src/deskicons.rs`: the desktop's shortcuts in the same style, and back (unit-tested)

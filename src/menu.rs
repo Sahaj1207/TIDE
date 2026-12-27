@@ -11,10 +11,12 @@
 
 use crate::bar::Palette;
 use crate::dockwin::StageView;
-use crate::kit::{paint, rgba, timespan, Kit, ShadowShape};
+use crate::extras::Picture;
+use crate::kit::{paint, rgba, small_icon, timespan, Kit, ShadowShape};
 use crate::{elog, info, lens};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use windows::core::{w, ComInterface, Result, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::UI::Color;
@@ -69,35 +71,40 @@ pub type Pic = Vec<(f32, f32, f32, f32)>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    Item { title: String, id: u32, checked: bool, enabled: bool, keys: String, sub: Vec<Row>, pic: Option<Pic> },
+    Item { title: String, id: u32, checked: bool, enabled: bool, keys: String, sub: Vec<Row>, pic: Option<Pic>, icon: Option<Arc<Picture>> },
     Line,
     Title(String),
 }
 
 impl Row {
     pub fn item(title: impl Into<String>, id: u32) -> Row {
-        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: String::new(), sub: Vec::new(), pic: None }
+        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: String::new(), sub: Vec::new(), pic: None, icon: None }
     }
 
     pub fn check(title: impl Into<String>, id: u32, on: bool) -> Row {
-        Row::Item { title: title.into(), id, checked: on, enabled: true, keys: String::new(), sub: Vec::new(), pic: None }
+        Row::Item { title: title.into(), id, checked: on, enabled: true, keys: String::new(), sub: Vec::new(), pic: None, icon: None }
     }
 
     pub fn off(title: impl Into<String>) -> Row {
-        Row::Item { title: title.into(), id: 0, checked: false, enabled: false, keys: String::new(), sub: Vec::new(), pic: None }
+        Row::Item { title: title.into(), id: 0, checked: false, enabled: false, keys: String::new(), sub: Vec::new(), pic: None, icon: None }
     }
 
     pub fn keyed(title: impl Into<String>, id: u32, keys: &str) -> Row {
-        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: keys.into(), sub: Vec::new(), pic: None }
+        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: keys.into(), sub: Vec::new(), pic: None, icon: None }
     }
 
     /// With a small screen before it, these parts of it filled.
     pub fn pic(title: impl Into<String>, id: u32, enabled: bool, keys: &str, pic: Pic) -> Row {
-        Row::Item { title: title.into(), id, checked: false, enabled, keys: keys.into(), sub: Vec::new(), pic: Some(pic) }
+        Row::Item { title: title.into(), id, checked: false, enabled, keys: keys.into(), sub: Vec::new(), pic: Some(pic), icon: None }
+    }
+
+    /// With a small picture before it.
+    pub fn icon(title: impl Into<String>, id: u32, icon: Arc<Picture>) -> Row {
+        Row::Item { title: title.into(), id, checked: false, enabled: true, keys: String::new(), sub: Vec::new(), pic: None, icon: Some(icon) }
     }
 
     pub fn sub(title: impl Into<String>, rows: Vec<Row>) -> Row {
-        Row::Item { title: title.into(), id: 0, checked: false, enabled: true, keys: String::new(), sub: rows, pic: None }
+        Row::Item { title: title.into(), id: 0, checked: false, enabled: true, keys: String::new(), sub: rows, pic: None, icon: None }
     }
 
     fn height(&self) -> f32 {
@@ -188,6 +195,12 @@ struct Menu {
 
 thread_local! {
     static MENU: RefCell<Option<Menu>> = RefCell::new(None);
+    static BY_RIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The last choice was made with the right button.
+pub fn by_right() -> bool {
+    BY_RIGHT.with(|r| r.get())
 }
 
 fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> Option<R> {
@@ -681,7 +694,7 @@ impl Menu {
             for (n, (row, (y, h))) in p.rows.iter().zip(places(&p.rows)).enumerate() {
                 let (y, h) = ((y * s).round(), h * s);
                 match row {
-                    Row::Item { title, checked, enabled, keys, sub, pic, .. } => {
+                    Row::Item { title, checked, enabled, keys, sub, pic, icon, .. } => {
                         let chosen = p.hot == Some(n);
                         if chosen {
                             let rect = D2D_RECT_F { left: PAD * s, top: y, right: p.w - PAD * s, bottom: y + h };
@@ -700,6 +713,10 @@ impl Menu {
                             let (cx, cy) = ((PAD + 12.5) * s, y + h / 2.0);
                             dc.DrawLine(at(cx - 4.0 * s, cy + 0.2 * s), at(cx - 1.2 * s, cy + 3.4 * s), brush, pen, None);
                             dc.DrawLine(at(cx - 1.2 * s, cy + 3.4 * s), at(cx + 4.0 * s, cy - 3.8 * s), brush, pen, None);
+                        }
+                        if let Some(p) = icon {
+                            let colour = if chosen { rgba(1.0, 1.0, 1.0, 1.0) } else { pal.label };
+                            small_icon(dc, p, (PAD + 11.0 + PIC.0 / 2.0) * s, y + h / 2.0, 16.0 * s, &colour)?;
                         }
                         if let Some(parts) = pic {
                             let (w, h2) = (PIC.0 * s, PIC.1 * s);
@@ -894,7 +911,7 @@ fn dragged_to(went: f32, ms: u128) -> bool {
 }
 
 fn indent(rows: &[Row]) -> f32 {
-    if rows.iter().any(|r| matches!(r, Row::Item { pic: Some(_), .. })) {
+    if rows.iter().any(|r| matches!(r, Row::Item { pic: Some(_), .. } | Row::Item { icon: Some(_), .. })) {
         PIC.0 + 19.0
     } else if rows.iter().any(|r| matches!(r, Row::Item { checked: true, .. })) {
         CHECKED_INDENT
@@ -937,7 +954,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             });
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
             let (x, y) = crate::mouse(lparam);
             let outside = with(|m| {
                 m.pressed = true;
@@ -950,10 +967,12 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let (x, y) = crate::mouse(lparam);
+            BY_RIGHT.with(|r| r.set(msg == WM_RBUTTONUP));
             with(|m| m.released(x, y));
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            BY_RIGHT.with(|r| r.set(false));
             let shut = with(|m| m.open && m.picked.is_none() && !m.panes.is_empty() && m.key(VIRTUAL_KEY(wparam.0 as u16))).unwrap_or(false);
             if shut {
                 close(true);
