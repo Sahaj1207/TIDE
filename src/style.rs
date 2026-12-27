@@ -76,6 +76,14 @@ pub fn of(icon: &Icon) -> Style {
     }
 }
 
+/// TIDE Settings' icon, `size` px, as icons look now.
+pub fn settings_icon(kit: &crate::kit::Kit, size: u32) -> windows::core::Result<Vec<u8>> {
+    let look = now();
+    let n = if look.plain() { size } else { size.max(128) };
+    let bgra = kit.pixels(n, n, |dc| crate::kit::settings_icon(dc, n as f32))?;
+    Ok(if look.plain() { bgra } else { apply(&bgra, n, size, look) })
+}
+
 /// What an app's own picture is remembered by, if this is an app's icon.
 pub fn app_key(icon: &Icon) -> Option<String> {
     match icon {

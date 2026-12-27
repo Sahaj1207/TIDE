@@ -182,7 +182,10 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
         ],
         LOOKS => vec![
             vec![line("theme", "Theme", Control::Cards(&prefs::THEMES[..if f.yours { prefs::YOURS + 1 } else { prefs::YOURS }], p.theme_now()))],
-            vec![line("look", "Appearance", choice("look", &prefs::LOOK)), line("color", "Color", Control::Dots(p.color as usize)), line("icons", "Icon and widget style", Control::Cards(&prefs::ICONS, p.icons as usize))],
+            vec![line("look", "Appearance", choice("look", &prefs::LOOK)), {
+                let note = if p.color == prefs::FROM_WALLPAPER { "Follows your wallpaper." } else { "The last one follows your wallpaper." };
+                noted("color", "Color", note, Control::Dots(p.color as usize))
+            }, line("icons", "Icon and widget style", Control::Cards(&prefs::ICONS, p.icons as usize))],
             vec![
                 noted("glass", "Glass", if p.liquid() { "Bends and blurs what’s behind it, live." } else { "Lighter on the PC, and shows in screen recordings." }, choice("glass", &prefs::GLASS)),
                 when(p.liquid(), line("tint", "Tint", slider("tint", "Clear", "Tinted"))),
@@ -252,6 +255,10 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             vec![
                 vec![noted("overview", "See every window", keys, choice("overview", &prefs::OVERVIEW)), line("corner", "By moving the pointer into a corner", choice("corner", &prefs::CORNER))],
                 vec![noted("snap", "Move windows with Ctrl+Alt+arrows", snap, switch("snap")), line("gaps", "Leave a margin around moved windows", switch("gaps"))],
+                vec![
+                    noted("switcher", "Alt+Tab shows one icon for each app", "While holding Alt: Q quits, H hides, \u{2193} shows the app\u{2019}s windows.", switch("switcher")),
+                    noted("quicklook", "Quick Look with the Space key", "Select a file in File Explorer, then press Space to see it.", switch("quicklook")),
+                ],
             ]
         }
         _ => {
@@ -263,7 +270,7 @@ fn page(section: usize, p: &Prefs, f: &Facts) -> Vec<Vec<Line>> {
             vec![vec![
                 noted("shortcut", "Keyboard shortcut", &note, choice("shortcut", &prefs::SHORTCUT)),
                 noted("files", "Find files and folders too", "By name and contents, from Windows’ own index.", switch("files")),
-                noted("clips", "Clipboard history", "Kept in memory on this PC, never saved or sent. Passwords are left out.", choice("clips", &prefs::CLIPS)),
+                noted("clips", "Clipboard history", "Kept in memory, never saved or sent. No passwords.", choice("clips", &prefs::CLIPS)),
             ]]
         }
     }
@@ -943,6 +950,8 @@ impl Window {
                         }
                         Control::Dots(chosen) => {
                             for (i, c) in prefs::COLOR_VALUES.iter().enumerate() {
+                                let own = i == prefs::FROM_WALLPAPER as usize;
+                                let c = if own { crate::shade::colour() } else { *c };
                                 let (x, c) = (dot_x(i), c.map(|v| v as f32 / 255.0));
                                 let disc = D2D1_ELLIPSE { point: at(x, mid), radiusX: DOT_R * s, radiusY: DOT_R * s };
                                 if i == 0 {
@@ -956,9 +965,17 @@ impl Window {
                                 } else {
                                     dc.FillEllipse(&disc, &ink(rgba(c[0], c[1], c[2], 1.0))?);
                                 }
+                                if own {
+                                    // A little landscape, as a picture's sign.
+                                    let hills = [(-5.6, 3.6), (-2.2, -1.2), (0.3, 2.0), (2.1, 0.2), (5.6, 3.6)].map(|(a, b)| at(x + a, mid + b));
+                                    crate::kit::polygon(dc, &hills, &white)?;
+                                    dc.FillEllipse(&D2D1_ELLIPSE { point: at(x + 2.4, mid - 3.4), radiusX: 1.5 * s, radiusY: 1.5 * s }, &white);
+                                }
                                 dc.DrawEllipse(&disc, &hair, 1.0, None);
                                 if i == chosen {
-                                    dc.FillEllipse(&D2D1_ELLIPSE { point: at(x, mid), radiusX: 3.0 * s, radiusY: 3.0 * s }, &white);
+                                    if !own {
+                                        dc.FillEllipse(&D2D1_ELLIPSE { point: at(x, mid), radiusX: 3.0 * s, radiusY: 3.0 * s }, &white);
+                                    }
                                     dc.DrawEllipse(&D2D1_ELLIPSE { point: at(x, mid), radiusX: (DOT_R + 2.6) * s, radiusY: (DOT_R + 2.6) * s }, &accent, 1.6 * s, None);
                                 }
                             }
@@ -986,7 +1003,7 @@ impl Window {
             _ => self.palette.dark,
         };
         let of = |c: [u8; 3], a: f32| rgba(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, a);
-        let colour = if t.color == 0 { D2D1_COLOR_F { a: 1.0, ..self.palette.highlight() } } else { of(prefs::COLOR_VALUES[t.color as usize], 1.0) };
+        let colour = if t.color == 0 { D2D1_COLOR_F { a: 1.0, ..self.palette.highlight() } } else if t.color == prefs::FROM_WALLPAPER { of(crate::shade::colour(), 1.0) } else { of(prefs::COLOR_VALUES[t.color as usize], 1.0) };
         unsafe {
             let ink = |c: D2D1_COLOR_F| dc.CreateSolidColorBrush(&c, None);
             let rect = |a: f32, b: f32, w: f32, h: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: (x + a) * s, top: (y + b) * s, right: (x + a + w) * s, bottom: (y + b + h) * s }, radiusX: 0.0, radiusY: 0.0 };

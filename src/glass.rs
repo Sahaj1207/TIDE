@@ -149,6 +149,13 @@ impl Sheet {
         }
     }
 
+    /// A layer of the owner's own, over what `draw` drew.
+    pub fn layer(&self) -> Result<ContainerVisual> {
+        let v = self.kit.compositor.CreateContainerVisual()?;
+        self.whole.Children()?.InsertAtTop(&v)?;
+        Ok(v)
+    }
+
     /// The owner draws its picture again after this.
     pub fn set_palette(&mut self, palette: Palette) {
         self.palette = palette;
@@ -195,6 +202,20 @@ impl Sheet {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, w.left, w.top, w.right - w.left, w.bottom - w.top, SWP_SHOWWINDOW | flags);
         }
         self.start_glass();
+    }
+
+    /// It's open and was laid out anew: go there, as it is.
+    pub fn moved(&mut self) {
+        if !self.open {
+            return;
+        }
+        let w = self.window;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND(0), w.left, w.top, w.right - w.left, w.bottom - w.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        }
+        if self.lens.is_some() {
+            self.render();
+        }
     }
 
     /// Outside any borrow of the owner's, as it sends messages.

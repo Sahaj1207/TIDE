@@ -128,6 +128,17 @@ struct Entry {
     wins: Vec<HWND>,
 }
 
+/// An app with windows open, for the app switcher.
+#[derive(Clone)]
+pub struct OpenApp {
+    pub key: String,
+    pub name: String,
+    pub icon: Option<Icon>,
+    /// Front to back.
+    pub wins: Vec<HWND>,
+    pub in_front: bool,
+}
+
 /// The stand-in desktop, for screenshots: where it is and its picture.
 pub struct StageView {
     pub area: RECT,
@@ -175,6 +186,8 @@ struct DockApp {
     entries: Vec<Entry>,
     /// Open apps that aren't kept, in the order they opened.
     extra_order: Vec<String>,
+    /// The open apps' keys, the one used last first.
+    recent: Vec<String>,
     /// The window on the desktop, px.
     window: RECT,
     scale: f32,
@@ -248,7 +261,7 @@ fn primary() -> HMONITOR {
 /// laptop gives only 4.5. Without this the Dock would take 15% more of the
 /// screen than on the Mac. Displays that don't say their size keep
 /// Windows' own scale.
-fn monitor_rects(m: HMONITOR) -> (RECT, RECT, f32) {
+pub fn monitor_rects(m: HMONITOR) -> (RECT, RECT, f32) {
     unsafe {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
@@ -340,6 +353,53 @@ pub fn front_windows() -> Vec<HWND> {
     with_dock(|d| d.entries.iter().find(|e| e.wins.contains(&front)).map(|e| e.wins.clone())).flatten().unwrap_or_default()
 }
 
+/// The open apps, the one used last first.
+pub fn open_apps() -> Vec<OpenApp> {
+    if crate::on_stage() {
+        return pretend_apps();
+    }
+    let front = match tasks::front() {
+        tasks::Front::App(w) => Some(w),
+        _ => None,
+    };
+    with_dock(|d| {
+        let of = |key: &String| d.entries.iter().find(|e| e.key == *key);
+        let app = |e: &Entry| {
+            // Front to back as they are now, and only those still there.
+            let mut wins: Vec<HWND> = e.wins.iter().copied().filter(|w| unsafe { IsWindow(*w) }.as_bool()).collect();
+            if let Some(i) = front.and_then(|f| wins.iter().position(|w| *w == f)) {
+                let w = wins.remove(i);
+                wins.insert(0, w);
+            }
+            let in_front = front.is_some_and(|f| wins.contains(&f));
+            OpenApp { key: e.key.clone(), name: e.pin.name.clone(), icon: e.pin.icon(), wins, in_front }
+        };
+        d.recent.iter().filter_map(of).map(app).filter(|a| !a.wins.is_empty()).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// On the stage: apps every PC has, each with one of the test windows.
+fn pretend_apps() -> Vec<OpenApp> {
+    const APPS: [(&str, &str); 7] = [
+        ("File Explorer", "Microsoft.Windows.Explorer"),
+        ("Calculator", index::CALCULATOR_APP),
+        ("Settings", index::SETTINGS_APP),
+        ("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+        ("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
+        ("Photos", "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"),
+        ("Microsoft Store", "Microsoft.WindowsStore_8wekyb3d8bbwe!App"),
+    ];
+    let n = std::env::var("TIDE_STAGE_APPS").ok().and_then(|n| n.parse().ok()).unwrap_or(APPS.len());
+    let tests: Vec<HWND> = tasks::open_windows().into_iter().filter(|w| tasks::class_name(*w) == "TIDE.Test").collect();
+    (0..n)
+        .map(|i| {
+            let (name, app) = APPS[i % APPS.len()];
+            OpenApp { key: format!("stage:{i}"), name: name.into(), icon: Some(Icon::App(app.into())), wins: tests.get(i).copied().into_iter().collect(), in_front: i == 0 }
+        })
+        .collect()
+}
+
 /// How much of the screen's bottom it keeps for itself, px.
 pub fn room_kept() -> f32 {
     with_dock(|d| if d.prefs.auto_hide || d.hidden { 0.0 } else { (dock::BOTTOM_GAP * 2.0 + d.dock.metrics().height) * d.scale }).unwrap_or(0.0)
@@ -395,6 +455,7 @@ pub fn start(kit: &Kit, palette: crate::bar::Palette, stage: Option<Rc<StageView
             pins: tasks::saved_pins(),
             entries: Vec::new(),
             extra_order: Vec::new(),
+            recent: Vec::new(),
             window: RECT::default(),
             scale: 1.0,
             appbar: false,
@@ -894,8 +955,20 @@ impl DockApp {
             tiles.push(TileInfo { key: mini_key(w), kind: Kind::Window, name, icon: app.and_then(|e| e.pin.icon()), running: false });
         }
         tiles.push(TileInfo { key: "trash".into(), kind: Kind::App, name: "Recycle Bin".into(), icon: Some(Icon::Item(tasks::RECYCLE_BIN.into())), running: false });
+        // Apps that opened behind the others were used before them all.
+        self.recent.retain(|k| entries.iter().any(|e| e.key == *k && !e.wins.is_empty()));
+        for w in &wins {
+            if let Some(e) = entries.iter().find(|e| e.wins.contains(&w.hwnd)) {
+                if !self.recent.contains(&e.key) {
+                    self.recent.push(e.key.clone());
+                }
+            }
+        }
         self.called.retain(|k| entries.iter().any(|e| e.key == *k && !e.wins.is_empty()));
         self.entries = entries;
+        if let tasks::Front::App(w) = tasks::front() {
+            self.used(w);
+        }
         let _ = self.dock.set_tiles(tiles);
         self.shape_minis();
         self.tell_front();
@@ -1033,10 +1106,7 @@ impl DockApp {
     fn ask_icons(&mut self) {
         for (icon, size) in self.dock.icons_needed() {
             if icon == Icon::Own {
-                let look = crate::style::now();
-                let n = if look.plain() { size } else { size.max(128) };
-                if let Ok(bgra) = self.kit.pixels(n, n, |dc| crate::kit::settings_icon(dc, n as f32)) {
-                    let bgra = if look.plain() { bgra } else { crate::style::apply(&bgra, n, size, look) };
+                if let Ok(bgra) = crate::style::settings_icon(&self.kit, size) {
                     self.dock.add_icon(index::Pixels { icon, size, bgra });
                 }
             } else if self.asked.insert((icon.clone(), size)) {
@@ -1545,7 +1615,16 @@ impl DockApp {
         self.start_motion();
     }
 
+    /// Its app was used last of all.
+    fn used(&mut self, hwnd: HWND) {
+        if let Some(e) = self.entries.iter().find(|e| e.wins.contains(&hwnd)) {
+            self.recent.retain(|k| *k != e.key);
+            self.recent.insert(0, e.key.clone());
+        }
+    }
+
     fn activated(&mut self, hwnd: HWND) {
+        self.used(hwnd);
         if let Some(e) = self.entries.iter().find(|e| e.wins.contains(&hwnd)) {
             let key = e.key.clone();
             self.dock.landed(&key);
@@ -1817,7 +1896,9 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => {
                 crate::standin::check();
+                crate::keys::check();
                 with_dock(|d| d.activated(other));
+                crate::look::front_changed(other);
                 SetTimer(hwnd, REFRESH_TIMER, REFRESH_MS, None);
             }
             HSHELL_FLASH => {
@@ -1976,6 +2057,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 d.seen = seen;
                 d.show_open();
             });
+            crate::switcher::follow();
             LRESULT(0)
         }
         WM_DOCK_TASKBAR => {

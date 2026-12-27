@@ -52,6 +52,10 @@ pub struct Prefs {
     pub snap: bool,
     /// Windows put in place keep a margin around them.
     pub gaps: bool,
+    /// Alt+Tab shows one icon for each app (switcher.rs).
+    pub switcher: bool,
+    /// Space shows a file in File Explorer (look.rs).
+    pub quick_look: bool,
     /// How long what's copied is kept: see `CLIPS`.
     pub clips: u8,
     /// How app icons look: see `ICONS`.
@@ -92,8 +96,10 @@ pub const CLIPS: [&str; 4] = ["Off", "30 minutes", "8 hours", "7 days"];
 pub const ICONS: [&str; 5] = ["Windows\u{2019}", "Default", "Dark", "Clear", "Tinted"];
 
 /// macOS' accent colours; the first is Windows' own accent.
-pub const COLORS: [&str; 9] = ["Auto", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"];
-pub const COLOR_VALUES: [[u8; 3]; 9] = [[0, 122, 255], [0, 122, 255], [175, 82, 222], [255, 45, 100], [255, 66, 58], [255, 149, 0], [255, 200, 0], [48, 200, 80], [142, 142, 147]];
+pub const COLORS: [&str; 10] = ["Auto", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite", "Wallpaper"];
+/// The choice that follows the wallpaper (shade.rs), whatever that is.
+pub const FROM_WALLPAPER: u8 = 9;
+pub const COLOR_VALUES: [[u8; 3]; 10] = [[0, 122, 255], [0, 122, 255], [175, 82, 222], [255, 45, 100], [255, 66, 58], [255, 149, 0], [255, 200, 0], [48, 200, 80], [142, 142, 147], [0, 122, 255]];
 
 /// What a theme sets, all at once.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,9 +124,9 @@ const PRESETS: [Theme; YOURS] = [
 ];
 
 /// Every setting's name, as in the file and `tide --set NAME VALUE`.
-pub const NAMES: [&str; 35] = [
+pub const NAMES: [&str; 37] = [
     "size", "magnify", "peak", "autohide", "wait", "attention", "bounce", "dots", "intoicon", "menubar", "extras", "percent", "date", "seconds", "clock", "glass", "tint", "motion", "look", "shortcut", "files",
-    "overview", "corner", "snap", "gaps", "clips", "icons", "color", "deskicons", "widgets", "wclock", "wcalendar", "wbattery", "wmusic", "wpc",
+    "overview", "corner", "snap", "gaps", "switcher", "quicklook", "clips", "icons", "color", "deskicons", "widgets", "wclock", "wcalendar", "wbattery", "wmusic", "wpc",
 ];
 
 impl Default for Prefs {
@@ -151,6 +157,8 @@ impl Default for Prefs {
             corner: 0,
             snap: true,
             gaps: true,
+            switcher: true,
+            quick_look: true,
             clips: 0,
             icons: 1,
             color: 0,
@@ -191,6 +199,8 @@ impl Prefs {
             "corner" => self.corner as f32,
             "snap" => b(self.snap),
             "gaps" => b(self.gaps),
+            "switcher" => b(self.switcher),
+            "quicklook" => b(self.quick_look),
             "clips" => self.clips as f32,
             "icons" => self.icons as f32,
             "color" => self.color as f32,
@@ -247,6 +257,8 @@ impl Prefs {
             "files" => self.files = on,
             "snap" => self.snap = on,
             "gaps" => self.gaps = on,
+            "switcher" => self.switcher = on,
+            "quicklook" => self.quick_look = on,
             "deskicons" => self.desk_icons = on,
             "widgets" => self.widgets = on,
             _ => match WIDGETS.iter().position(|w| *w == name) {

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -36,6 +37,15 @@ pub enum What {
     Apps,
     /// An icon at a size, in a style, or a chosen picture in its place.
     Icon(Icon, u32, Style, Option<String>),
+    /// What's in a file, in `room` px (sight.rs).
+    Look { path: String, page: u32, room: (u32, u32) },
+}
+
+/// Sent as a `Box<Seen>`: what was asked for, and what there is to see.
+pub struct Seen {
+    pub path: String,
+    pub page: u32,
+    pub sight: crate::sight::Sight,
 }
 
 /// Something asked for, and where its answer goes: a window and a message,
@@ -77,8 +87,24 @@ pub fn ask(what: What, hwnd: HWND, msg: u32) {
     tell(Note::Ask(Asked { what, hwnd: hwnd.0, msg, again: false }));
 }
 
-pub fn hold(on: bool) {
-    tell(Note::Hold(on));
+/// Who has the helper stay: one letting go doesn't send it away from the
+/// other.
+#[derive(Clone, Copy)]
+pub enum Holder {
+    Search = 1,
+    Look = 2,
+}
+
+pub fn hold(who: Holder, on: bool) {
+    static HOLDERS: AtomicU8 = AtomicU8::new(0);
+    tell(Note::Hold(held_by(&HOLDERS, who, on)));
+}
+
+/// `who` holds or lets go: is it held by anyone now?
+fn held_by(all: &AtomicU8, who: Holder, on: bool) -> bool {
+    let who = who as u8;
+    let was = if on { all.fetch_or(who, SeqCst) } else { all.fetch_and(!who, SeqCst) };
+    if on { true } else { was & !who != 0 }
 }
 
 type Waiting = Arc<Mutex<HashMap<u32, Asked>>>;
@@ -211,6 +237,7 @@ fn give(a: Asked, bytes: Vec<u8>) {
                 let whole = bytes.len() == (size * size * 4) as usize;
                 post(a.hwnd, a.msg, Pixels { icon, size, bgra: if whole { bytes } else { Vec::new() } });
             }
+            What::Look { path, page, .. } => post(a.hwnd, a.msg, Seen { path, page, sight: crate::sight::Sight::from(bytes) }),
         }
     }
 }
@@ -219,6 +246,7 @@ fn work(what: &What) -> Vec<u8> {
     match what {
         What::Apps => pack(&index::apps()),
         What::Icon(icon, size, look, own) => index::load_styled(icon, *size, *look, own.as_deref()).unwrap_or_default(),
+        What::Look { path, page, room } => crate::sight::see(path, *page, *room).bytes(),
     }
 }
 
@@ -256,8 +284,13 @@ pub fn serve() -> ! {
 }
 
 fn question(id: u32, what: &What) -> Vec<u8> {
+    let sizes: String;
     let (kind, size, look, text, own) = match what {
         What::Apps => (0u8, 0, Style::default(), "", None),
+        What::Look { path, page, room } => {
+            sizes = format!("{} {}", room.0, room.1);
+            (5, *page, Style::default(), path.as_str(), Some(sizes.as_str()))
+        }
         What::Icon(icon, size, look, own) => {
             let (kind, text) = match icon {
                 Icon::App(t) => (1, t.as_str()),
@@ -304,6 +337,12 @@ fn asked(from: &mut impl Read) -> std::io::Result<(u32, What)> {
         1 => Icon::App(text),
         2 => Icon::File(text),
         3 => Icon::Item(text),
+        5 => {
+            let sizes = own.unwrap_or_default();
+            let mut n = sizes.split(' ').filter_map(|n| n.parse().ok());
+            let room = (n.next().unwrap_or(1), n.next().unwrap_or(1));
+            return Ok((id, What::Look { path: text, page: size, room }));
+        }
         _ => Icon::Own,
     };
     let what = What::Icon(icon, size, Style::from(look), own);
@@ -344,15 +383,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_letting_go_leaves_it_to_the_other() {
+        let all = AtomicU8::new(0);
+        assert!(held_by(&all, Holder::Look, true));
+        assert!(held_by(&all, Holder::Search, true));
+        assert!(held_by(&all, Holder::Look, false));
+        assert!(!held_by(&all, Holder::Search, false));
+        assert!(!held_by(&all, Holder::Look, false));
+    }
+
+    #[test]
     fn a_question_arrives_whole() {
         let icon = Icon::File("C:\\Bücher\\一.pdf".into());
         let look = Style { tile: true, look: 2, light: false, tint: [9, 8, 7] };
         let mut bytes = question(7, &What::Icon(icon.clone(), 70, look, Some("C:\\ü.png".into())));
         bytes.extend(question(8, &What::Apps));
+        bytes.extend(question(9, &What::Look { path: "C:\\ü.pdf".into(), page: 3, room: (1382, 900) }));
         let mut from = &bytes[..];
         let (id, what) = asked(&mut from).unwrap();
         assert!(id == 7 && matches!(what, What::Icon(i, 70, l, o) if i == icon && l == look && o.as_deref() == Some("C:\\ü.png")));
         assert!(matches!(asked(&mut from).unwrap(), (8, What::Apps)));
+        assert!(matches!(asked(&mut from).unwrap(), (9, What::Look { path, page: 3, room: (1382, 900) }) if path == "C:\\ü.pdf"));
         assert!(asked(&mut from).is_err());
     }
 

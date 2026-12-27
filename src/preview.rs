@@ -27,6 +27,8 @@ pub struct Preview {
     pub facts: Vec<(String, String)>,
     /// A text file's first lines.
     pub text: Option<String>,
+    /// The app that opens it, if asked for.
+    pub app: Option<String>,
 }
 
 pub struct Loader {
@@ -34,7 +36,9 @@ pub struct Loader {
 }
 
 impl Loader {
-    pub fn start(hwnd: HWND, message: u32) -> Loader {
+    /// `with_app`: for Quick Look, which app opens the file rather than its
+    /// first lines.
+    pub fn start(hwnd: HWND, message: u32, with_app: bool) -> Loader {
         let pending: Arc<(Mutex<Option<(String, bool)>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let p = pending.clone();
         let h = hwnd.0;
@@ -50,7 +54,7 @@ impl Loader {
                 }
                 slot.take().unwrap()
             };
-            let preview = Box::into_raw(Box::new(read(&path, folder)));
+            let preview = Box::into_raw(Box::new(read(&path, folder, with_app)));
             unsafe {
                 if !PostMessageW(HWND(h), message, WPARAM(0), LPARAM(preview as isize)).as_bool() {
                     drop(Box::from_raw(preview));
@@ -79,7 +83,7 @@ pub fn is_text(path: &str) -> bool {
     path.rsplit_once('.').map(|(_, e)| TEXT_TYPES.contains(&e.to_lowercase().as_str())).unwrap_or(false)
 }
 
-fn read(path: &str, folder: bool) -> Preview {
+fn read(path: &str, folder: bool, with_app: bool) -> Preview {
     let mut p = Preview { path: path.to_string(), kind: type_name(path).unwrap_or_else(|| if folder { "Folder".into() } else { "Document".into() }), ..Default::default() };
     let meta = std::fs::metadata(path).ok();
     if folder {
@@ -101,10 +105,28 @@ fn read(path: &str, folder: bool) -> Preview {
     if let Some((parent, _)) = path.rsplit_once('\\') {
         p.facts.push(("Where".into(), parent.to_string()));
     }
-    if !folder && is_text(path) {
+    if with_app {
+        p.app = if folder { None } else { app_for(path) };
+    } else if !folder && is_text(path) && !crate::sight::in_the_cloud(path) {
         p.text = excerpt(path);
     }
     p
+}
+
+/// The app that opens files like this one.
+fn app_for(path: &str) -> Option<String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME};
+    let (_, ext) = path.rsplit(['\\', '/']).next()?.rsplit_once('.')?;
+    // These open by themselves.
+    if matches!(ext.to_lowercase().as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "lnk" | "url" | "appref-ms") {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    let mut n = buf.len() as u32;
+    let r = unsafe { AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, &HSTRING::from(format!(".{ext}")), PCWSTR::null(), PWSTR(buf.as_mut_ptr()), &mut n) };
+    let name = String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(buf.len())]);
+    (r.is_ok() && !name.trim().is_empty()).then_some(name)
 }
 
 /// Windows' own name for the file's type ("PDF Document").

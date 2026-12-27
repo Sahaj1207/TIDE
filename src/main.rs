@@ -39,6 +39,7 @@ mod actions;
 mod banner;
 mod bar;
 mod calc;
+mod chosen;
 mod clips;
 mod commands;
 mod control;
@@ -53,10 +54,12 @@ mod glass;
 mod guard;
 mod helper;
 mod index;
+mod keys;
 mod kit;
 mod lens;
 mod log;
 mod login;
+mod look;
 mod menu;
 mod menubar;
 mod overview;
@@ -67,12 +70,15 @@ mod rank;
 mod screen;
 mod search;
 mod settings;
+mod shade;
+mod sight;
 mod signs;
 mod snap;
 mod spring;
 mod stage;
 mod standin;
 mod style;
+mod switcher;
 mod system;
 mod taskbar;
 mod tasks;
@@ -128,6 +134,8 @@ const WM_CLIPS: u32 = WM_APP + 17;
 const WM_WELCOME: u32 = WM_APP + 18;
 /// The graphics card's driver was reset (lens.rs).
 const WM_GLASS_LOST: u32 = WM_APP + 19;
+/// The wallpaper's colour is another one (shade.rs). 20 is `keys::WM_KEYS`.
+const WM_SHADE: u32 = WM_APP + 21;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The PC's own values are looked at again after this long.
 const VALUES_AFTER_S: u64 = 20;
@@ -338,7 +346,7 @@ fn accent() -> windows::UI::Color {
     match prefs::get().color as usize {
         0 => ui_settings().0,
         n => {
-            let [r, g, b] = prefs::COLOR_VALUES[n];
+            let [r, g, b] = if n == prefs::FROM_WALLPAPER as usize { shade::colour() } else { prefs::COLOR_VALUES[n] };
             windows::UI::Color { A: 255, R: r, G: g, B: b }
         }
     }
@@ -355,6 +363,7 @@ fn restyle(palette: &bar::Palette) {
 /// Draw every app's icon again.
 fn restyle_all() {
     dockwin::restyle();
+    switcher::restyle();
     with_app(|app| {
         app.asked.clear();
         app.bar.restyle();
@@ -393,6 +402,8 @@ fn repaint() {
     settings::set_palette(now);
     control::set_palette(now);
     overview::set_palette(now);
+    switcher::set_palette(now);
+    look::set_palette(now);
     widgets::set_palette(now);
     restyle(&now);
     deskicons::follow();
@@ -410,6 +421,8 @@ fn use_liquid(on: bool) {
     menubar::set_liquid(on);
     control::set_liquid(on);
     banner::set_liquid(on);
+    switcher::set_liquid(on);
+    look::set_liquid(on);
     welcome::set_liquid(on);
     with_app(|app| app.set_liquid(on));
 }
@@ -446,6 +459,9 @@ static GLASS_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 
 /// The settings changed (see `settings::change`).
 fn changed(was: prefs::Prefs, p: prefs::Prefs) {
+    if was.color != p.color {
+        follow_wallpaper();
+    }
     if was.look != p.look || was.color != p.color || was.icons != p.icons {
         repaint();
     }
@@ -469,6 +485,10 @@ fn changed(was: prefs::Prefs, p: prefs::Prefs) {
         if let Some((hwnd, false)) = with_app(|app| (app.hwnd, app.stage.is_some())) {
             take_window_keys(hwnd);
         }
+    }
+    if was.switcher != p.switcher || was.quick_look != p.quick_look {
+        listen();
+        switcher::follow();
     }
     if was.corner != p.corner {
         overview::set_corner(p.corner);
@@ -577,6 +597,23 @@ fn take_window_keys(hwnd: HWND) {
     TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
     if taken != 0 {
         info!("some window keys are taken by another app ({taken})");
+    }
+}
+
+/// If the highlight colour is the wallpaper's, look at that again.
+fn follow_wallpaper() {
+    if prefs::get().color == prefs::FROM_WALLPAPER {
+        if let Some(hwnd) = with_app(|app| app.hwnd) {
+            shade::learn(hwnd, WM_SHADE);
+        }
+    }
+}
+
+/// Hear Alt+Tab and Space in File Explorer, as chosen.
+fn listen() {
+    let p = prefs::get();
+    if let Some(hwnd) = with_app(|app| app.hwnd) {
+        keys::listen(hwnd, p.switcher, p.quick_look);
     }
 }
 
@@ -1451,7 +1488,7 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, COOL_TIMER);
             let _ = KillTimer(self.hwnd, TIDY_TIMER);
-            helper::hold(true);
+            helper::hold(helper::Holder::Search, true);
         }
         self.state = State::Shown;
         self.generation += 1;
@@ -1516,7 +1553,7 @@ impl App {
         self.pump.run(false);
         let _ = self.bar.reset_motion();
         unsafe { SetTimer(self.hwnd, TIDY_TIMER, TIDY_MS, None) };
-        helper::hold(false);
+        helper::hold(helper::Holder::Search, false);
         if self.stage.is_none() && self.lens.is_some() {
             unsafe {
                 SetTimer(self.hwnd, COOL_TIMER, KEEP_WARM_MS, None);
@@ -2021,6 +2058,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             window_key(wparam.0 as i32);
             LRESULT(0)
         }
+        WM_SHADE => {
+            if prefs::get().color == prefs::FROM_WALLPAPER {
+                repaint();
+            }
+            LRESULT(0)
+        }
+        keys::WM_KEYS => {
+            if let Some(what) = keys::Say::from(wparam.0) {
+                if what as usize >= keys::Say::Look as usize {
+                    look::say(what, lparam.0);
+                } else {
+                    switcher::say(what);
+                }
+            }
+            LRESULT(0)
+        }
         WM_SNAP => {
             snap::to(wparam.0);
             LRESULT(0)
@@ -2312,6 +2365,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 repaint();
                 menubar::refresh_look();
                 widgets::wallpaper_changed();
+                follow_wallpaper();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2553,6 +2607,37 @@ fn send_to_running(args: &[String]) -> bool {
             }
         } else if args.iter().any(|a| a == "--overview") {
             post(hwnd, WM_OVERVIEW);
+        } else if let Some(n) = arg("--look") {
+            // One of the stage's own files, by its number, or all of them.
+            let (what, which) = match n.as_str() {
+                "close" => (keys::Say::LookClose, 0),
+                "next" => (keys::Say::LookNext, 0),
+                "back" => (keys::Say::LookBack, 0),
+                "all" => (keys::Say::Look, -1),
+                n => (keys::Say::Look, n.parse().unwrap_or(0)),
+            };
+            if std::env::var_os("TIDE_ON_STAGE").is_some() {
+                PostMessageW(hwnd, keys::WM_KEYS, WPARAM(what as usize), LPARAM(which));
+            }
+        } else if let Some(name) = arg("--press") {
+            // As if it was pressed, on the stage only.
+            use keys::Say;
+            let what = match name.as_str() {
+                "next" => Say::Next,
+                "back" => Say::Back,
+                "held" => Say::NextHeld,
+                "done" => Say::Done,
+                "cancel" => Say::Cancel,
+                "quit" => Say::Quit,
+                "hide" => Say::Hide,
+                "windows" => Say::Windows,
+                "nextwindow" => Say::NextWindow,
+                "backwindow" => Say::BackWindow,
+                _ => return true,
+            };
+            if std::env::var_os("TIDE_ON_STAGE").is_some() {
+                PostMessageW(hwnd, keys::WM_KEYS, WPARAM(what as usize), LPARAM(0));
+            }
         } else if let Some(n) = arg("--place") {
             PostMessageW(hwnd, WM_SNAP, WPARAM(n.parse().unwrap_or(snap::BACK)), LPARAM(0));
         } else if let Some(name) = arg("--set") {
@@ -2687,6 +2772,9 @@ fn main() -> windows::core::Result<()> {
             width: st.width,
             height: st.height,
         }));
+        if let Some(st) = &dock_stage {
+            shade::learn_from(&st.pixels);
+        }
         let app = App {
             hwnd,
             bar,
@@ -2725,7 +2813,7 @@ fn main() -> windows::core::Result<()> {
             asked: Default::default(),
             quick_look: false,
             clip_look: true,
-            preview: preview::Loader::start(hwnd, WM_PREVIEW),
+            preview: preview::Loader::start(hwnd, WM_PREVIEW, false),
             facts: None,
             menu: None,
             pump: Pump::start(hwnd, WM_FRAME),
@@ -2755,6 +2843,8 @@ fn main() -> windows::core::Result<()> {
                 control::start(&kit, dock_palette, dock_stage.clone())?;
                 overview::start(&kit, dock_palette, dock_stage.clone());
                 banner::start(&kit, dock_palette, dock_stage.clone());
+                switcher::start(&kit, dock_palette, dock_stage.clone())?;
+                look::start(&kit, dock_palette, dock_stage.clone())?;
                 welcome::start(&kit, dock_palette, dock_stage.clone());
                 if let Some(s) = &dock_stage {
                     snap::pretend(s.area);
@@ -2806,6 +2896,10 @@ fn main() -> windows::core::Result<()> {
             "none on the stage".into()
         } else {
             take_window_keys(hwnd);
+            if with_dock {
+                listen();
+                follow_wallpaper();
+            }
             take_shortcut(hwnd)
         };
 

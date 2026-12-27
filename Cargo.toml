@@ -1,6 +1,6 @@
 [package]
 name = "tide"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "TIDE: a Mac-style launcher for Windows"
 license = "MIT"
@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 windows = { version = "0.48", features = [
     "implement",
+    "Data",
+    "Data_Pdf",
     "Devices",
     "Devices_Radios",
     "Foundation",
@@ -19,6 +21,8 @@ windows = { version = "0.48", features = [
     "Graphics_DirectX_Direct3D11",
     "Media",
     "Media_Control",
+    "Media_Core",
+    "Media_Playback",
     "Networking",
     "Networking_Connectivity",
     "Security_Authorization_AppCapabilityAccess",
@@ -50,6 +54,7 @@ windows = { version = "0.48", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_IndexServer",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -80,6 +85,7 @@ windows = { version = "0.48", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -179,6 +179,28 @@ What sets it apart:
   or two windows side by side or one above the other, or four in quarters,
   by Ctrl+Alt with arrows and letters, the Window menu or Search. With the Mac's even margins if wanted.
 
+- The app switcher: Alt+Tab shows one row of big icons on glass, one for
+  each app, the last used first, as Cmd+Tab does. Tab, Shift+Tab, the
+  arrows or the pointer choose; letting go of Alt goes there, Esc doesn't.
+  While Alt is held, Q quits the chosen app, H hides it and Down shows its
+  windows. A quick tap goes to the last app without showing anything.
+  Alt with the key above Tab goes through one app's windows. In a game that
+  has the whole screen, and in windows run as administrator, Alt+Tab stays
+  Windows' own.
+
+### Quick Look
+
+- Select a file in File Explorer or on the desktop and press Space: it
+  opens on glass, large. Space or Esc closes it. With several selected, Left
+  and Right go through them; with one, moving the selection in File Explorer
+  changes what's shown.
+- Pictures (turned the right way up), PDFs page by page, text and code,
+  the words of Word and other documents Windows can read, and films and
+  sounds that play with a pause button and a track. Anything else shows its
+  icon, kind, size and dates.
+- A Space typed in a file's name, in a search or in the address is a space.
+- Files that are only in the cloud aren't downloaded for it.
+
 ### Looks
 
 - Every app's icon stands on a Mac's rounded tile, whatever shape it came
@@ -189,6 +211,8 @@ What sets it apart:
 - Themes set the appearance, the icons and the colour in one click: Mac,
   Midnight, Crystal, Sunset, Rose, Windows. Change something and the result
   is kept as Yours.
+- The colour can follow the wallpaper: the last dot in Settings takes the
+  strongest colour in the picture and changes when the picture does.
 - Any picture for one app: right-click it in the Dock, Options, Change
   Icon. Use Its Own Icon goes back.
 - Match the icons on the desktop (off until turned on): the user's own
@@ -234,7 +258,7 @@ works at once and is saved; Reset puts it all back.
 - Menu Bar: shown or not, date, seconds, 12 or 24 hours, battery
   percentage, background apps and which of them stay in view.
 - Windows: the keys and the corner that show every window, the keys for
-  places, margins.
+  places, margins, the app switcher, and Quick Look with the Space key.
 - Desktop: matching the icons there, and which widgets.
 - Search: its shortcut (Alt+Space, Ctrl+Space, Win+Alt+Space or
   Ctrl+Alt+Space; if another app holds it, it says so and uses the next
@@ -253,6 +277,9 @@ works at once and is saved; Reset puts it all back.
   companies' icon plug-ins into it: both leave with the helper, and a
   plug-in that crashes can't take TIDE along.
 - A few seconds after Search closes, what it kept only to be quick goes.
+- Alt+Tab and Space need TIDE to hear the keys. A thread that does nothing
+  else hears them, keeps none, and writes none down. Turning both off in
+  Settings stops it.
 - TIDE draws on the processor, which takes far less memory than a graphics
   driver and is as quick for things this small. Only Liquid glass uses the
   graphics card, and lets it go when Frosted is chosen.
@@ -309,12 +336,15 @@ The Dock: `--dock-hover N` (point at the Nth icon), `--dock-leave`,
 `--dock-show N`, `--dock-menu N` (`-1`: the Dock's own),
 `--dock-settings N` (the Settings window's Nth section), `--dock-resize N`, `--dock-lift N`, `--dock-carry N`,
 `--dock-away`, `--dock-drop`, `--autohide` (hiding on the stage),
-`--no-dock` (Search alone). The Menu Bar: `--bar-menu N`.
+`--no-dock` (Search alone). The Menu Bar: `--bar-menu N`. On the stage only:
+the app switcher, `--press next|back|done|cancel|...`, and Quick Look over the
+files of the folder named in `TIDE_STAGE_LOOK`, `--look N|all|next|back|close`.
 `--set NAME VALUE` changes a setting of a running TIDE: `size`, `magnify`,
 `peak`, `autohide`, `wait` (ms), `attention`, `bounce`, `dots`, `intoicon`,
 `menubar`, `percent`, `date`, `seconds`, `clock`, `glass`, `tint`, `motion`,
 `look`, `shortcut`, `files`, `clips`, `theme`, `icons`, `color`, `deskicons`,
-`widgets`, `wclock`, `wcalendar`, `wbattery`, `wmusic`, `wpc`; a number, on or off, or a choice's place in its
+`widgets`, `wclock`, `wcalendar`, `wbattery`, `wmusic`, `wpc`, `switcher`,
+`quicklook`; a number, on or off, or a choice's place in its
 list from 0. Pictures of every Settings section without opening it:
 `cargo test pictures_of_settings -- --ignored`; of every icon style:
 `cargo test pictures_of_styles -- --ignored`. The log is at
@@ -355,6 +385,12 @@ stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 - `src/glass.rs`: a window of any number of glass pieces
 - `src/control.rs`, `src/system.rs`: Control Center, and what it turns and slides
 - `src/overview.rs`, `src/snap.rs`: every window at a glance, and window places (unit-tested)
+- `src/keys.rs`: hears Alt+Tab and Space, and what each key means then (unit-tested)
+- `src/switcher.rs`: the app switcher (unit-tested)
+- `src/look.rs`: Quick Look's window (unit-tested)
+- `src/chosen.rs`: what's selected in File Explorer or on the desktop (unit-tested)
+- `src/sight.rs`: turns a file into a picture, a page or words (unit-tested)
+- `src/shade.rs`: the wallpaper's colour (unit-tested)
 - `src/welcome.rs`: the first start's welcome
 - `src/power.rs`: sleep, lock, restart, shut down, log out
 - `src/taskbar.rs`: hiding Windows' taskbar while the Dock runs, and putting it back

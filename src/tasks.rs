@@ -451,6 +451,38 @@ pub fn bring_forward(wins: &[HWND]) {
     }
 }
 
+/// Windows lets only the program that had the last key or click choose what's
+/// in front. An empty move of the mouse makes that TIDE (PowerToys does the
+/// same).
+pub fn earn_front() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
+    if crate::on_stage() {
+        return;
+    }
+    let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+    unsafe { SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// The app in front shows its next window, or the one before: the one that
+/// was in front goes behind the others. `wins` are the app's.
+pub fn next_window(wins: &[HWND], forward: bool) {
+    let mut wins: Vec<HWND> = only_may(wins).into_iter().filter(|w| unsafe { IsWindowVisible(*w).as_bool() && !IsIconic(*w).as_bool() }).collect();
+    // Front to back as they are now.
+    let order = open_windows();
+    wins.sort_by_key(|w| order.iter().position(|o| o == w));
+    let [first, .., last] = wins[..] else { return };
+    let to = if forward { wins[1] } else { last };
+    earn_front();
+    unsafe {
+        if forward {
+            let _ = SetWindowPos(first, last, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        if !SetForegroundWindow(to).as_bool() || GetForegroundWindow() != to {
+            SwitchToThisWindow(to, true);
+        }
+    }
+}
+
 /// What's in front.
 pub enum Front {
     App(HWND),

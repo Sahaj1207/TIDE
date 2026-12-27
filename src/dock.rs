@@ -295,7 +295,7 @@ pub fn lay_out(tiles: &[(f32, f32)], m: &Metrics, pointer: f32, amount: f32) -> 
 /// (`size` px square, premultiplied BGRA) that's drawn on, and the rect in
 /// a `square` px square it's scaled into: its longer side `BODY` of the
 /// square, centred.
-fn on_grid(bgra: &[u8], size: u32, square: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+pub fn on_grid(bgra: &[u8], size: u32, square: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let n = size as usize;
     let (mut l, mut t, mut r, mut b) = (n, n, 0usize, 0usize);
     for y in 0..n {
