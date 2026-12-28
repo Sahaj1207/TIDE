@@ -457,4 +457,5 @@ stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Made and maintained by Sahaj Alatage ([@Sahaj1207](https://github.com/Sahaj1207)).
+MIT: see [LICENSE](LICENSE).
