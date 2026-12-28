@@ -24,10 +24,15 @@ What sets it apart:
 
 ## Getting it
 
-For Windows 11 (Windows 10 from version 2004 may do), 64-bit. There's no
-ready-made setup to download yet, as it isn't signed yet; until then, build it
-yourself (below). It installs for one user, needs no administrator, and
-uninstalls from Windows' Settings like any app.
+Download the setup from [Releases](https://github.com/Sahaj1207/TIDE/releases/latest)
+and run it. For Windows 11 (Windows 10 from version 2004 may do), 64-bit. It
+installs for one user, needs no administrator, and uninstalls from Windows'
+Settings like any app.
+
+**"Windows protected your PC"?** TIDE isn't signed yet, so Windows doesn't know
+it: click More info, then Run anyway. With Smart App Control on, Windows blocks
+unsigned apps altogether. GitHub shows each file's SHA-256 checksum, so you can
+check your download.
 
 TIDE is an independent project. It isn't made, backed or approved by Apple or
 Microsoft, and carries none of Apple's icons, fonts or code. Mac, MacBook,
