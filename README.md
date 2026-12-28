@@ -22,6 +22,17 @@ What sets it apart:
   and any phone, with nothing to install on the phone.
 - **It replaces nothing.** Explorer stays; quit TIDE and Windows is as before.
 
+## Getting it
+
+For Windows 11 (Windows 10 from version 2004 may do), 64-bit. There's no
+ready-made setup to download yet, as it isn't signed yet; until then, build it
+yourself (below). It installs for one user, needs no administrator, and
+uninstalls from Windows' Settings like any app.
+
+TIDE is an independent project. It isn't made, backed or approved by Apple or
+Microsoft, and carries none of Apple's icons, fonts or code. Mac, MacBook,
+macOS, Spotlight, AirDrop and iPhone are Apple's trademarks.
+
 ## What it does
 
 ### Search
@@ -333,7 +344,7 @@ works at once and is saved; Reset puts it all back.
 | Reading the Apps folder | ~450 ms, in the background at start and every 5 min when opened |
 | Memory (private) | ~50 MB with Frosted glass, 52 MB after using all of it (0.10: 135 and 154 MB); 123 to 139 MB with Liquid glass, which needs the graphics card |
 | The helper, only while Search is open | ~43 MB, gone 4 s after |
-| The program | 1.9 MB; the setup 5.6 MB with FLOAT in it |
+| The program | 2.5 MB; the setup 5.8 MB with FLOAT in it |
 | Start, all of TIDE | ~380 ms; ~150 ms of it the Dock and the Menu Bar |
 | CPU, Dock hidden | ~0.2% of one core |
 | CPU, Dock out | under 1% of one core over a still desktop, more when things move behind it |
@@ -355,7 +366,9 @@ FLOAT's own setup):
 
     python setup\build.py --float path\to\FLOAT_3.3.0_x64-setup.exe
 
-It isn't signed, so Windows may say it doesn't know it the first time.
+It isn't signed, so Windows may say it doesn't know it the first time. With a
+certificate for signing code, `--sign THUMBPRINT` signs TIDE, its uninstaller,
+FLOAT's setup and the setup itself.
 `/S` installs quietly, `/S /FLOAT` with FLOAT too.
 
 Run `tide.exe` again to show or hide the bar. Test options: `--stage`
@@ -441,3 +454,7 @@ stage only a folder named in `TIDE_STAGE_DESKTOP` is touched.
 - `src/deskicons.rs`: the desktop's shortcuts in the same style, and back (unit-tested)
 - `src/widgets.rs`: the widgets on the desktop (unit-tested)
 - `src/stage.rs`: the stand-in desktop for testing
+
+## License
+
+MIT. See [LICENSE](LICENSE).

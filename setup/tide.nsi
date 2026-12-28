@@ -1,6 +1,7 @@
 ; TIDE's setup program: for this user only, no administrator needed, no
 ; network. FLOAT comes along if it's chosen. Made by setup/build.py, which
-; gives VERSION, EXE, FLOAT, FLOAT_VERSION, ART and OUT.
+; gives VERSION, EXE, FLOAT, FLOAT_VERSION, ART and OUT, and SIGN (the signing
+; command) when it's to be signed.
 ;
 ;   TIDE-setup.exe /S            quietly
 ;   TIDE-setup.exe /S /FLOAT     with FLOAT
@@ -16,6 +17,10 @@ SetCompressor /SOLID lzma
 !include LogicLib.nsh
 !include WinVer.nsh
 !include x64.nsh
+
+!ifdef SIGN
+  !uninstfinalize '${SIGN} "%1"' = 0
+!endif
 
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TIDE"
 
